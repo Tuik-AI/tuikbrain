@@ -1,7 +1,7 @@
 [project]
 name = "tuikbrain"
 version = "0.2.0"
-description = "Tuik Brain — multimodal second brain for founders and operators (PostgreSQL + pgvector + OpenRouter)"
+description = "A fast and multimodal second brain with zero headaches. Your notes, emails, calls, photos, and follow-ups in one private place you actually own. Created by tuik.ai."
 readme = "README.md"
 license = { text = "MIT" }
 authors = [{ name = "Tuik AI", email = "hello@tuik.ai" }]
