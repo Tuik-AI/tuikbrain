@@ -1,0 +1,957 @@
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import mimetypes
+import re
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from tuikbrain.ai import OpenRouterClient
+from tuikbrain.config import BrainConfig
+from tuikbrain.db import get_conn
+from tuikbrain.schema import SchemaPack, load_schema
+
+logger = logging.getLogger(__name__)
+
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp", ".gif"}
+WIKILINK_RE = re.compile(r"\[\[([^\[\]|]+)(?:\|[^\[\]]+)?\]\]")
+MDLINK_RE = re.compile(r"(?<!!)\[[^\]]+\]\(([^)#]+\.md)\)")
+MDIMAGE_RE = re.compile(r"!\[([^\]]*)\]\(([^)]+)\)")
+FRONTMATTER_RE = re.compile(r"\A---\r?\n(.*?)\r?\n---\r?\n?", re.DOTALL)
+CHECKBOX_RE = re.compile(r"^\s*[-*]\s+\[([ xX])\]\s+(.+?)\s*$")
+BULLET_RE = re.compile(r"^\s*(?:[-*]|\d+\.)\s+(.+?)\s*$")
+ACTION_HEADING_RE = re.compile(
+    r"^#{2,3}\s+(action items|follow-?ups|next steps|open threads|todos?|tasks)\b",
+    re.IGNORECASE,
+)
+
+
+def slugify(text: str) -> str:
+    s = text.strip().lower()
+    s = re.sub(r"[^a-z0-9/_\-]+", "-", s)
+    s = re.sub(r"-{2,}", "-", s).strip("-")
+    return s or "untitled"
+
+
+def _file_stat(path: Path) -> tuple[int, int]:
+    st = path.stat()
+    return st.st_mtime_ns, st.st_size
+
+
+def parse_markdown(raw: str) -> tuple[dict[str, Any], str]:
+    match = FRONTMATTER_RE.match(raw)
+    if not match:
+        return {}, raw
+    fm_text = match.group(1)
+    body = raw[match.end() :]
+    try:
+        parsed = yaml.safe_load(fm_text) or {}
+        if not isinstance(parsed, dict):
+            parsed = {}
+    except Exception:
+        parsed = {}
+    return parsed, body
+
+
+def serialize_markdown(frontmatter: dict[str, Any], body: str) -> str:
+    if not frontmatter:
+        return body.lstrip("\n")
+    fm_str = yaml.safe_dump(frontmatter, sort_keys=False, allow_unicode=True).strip()
+    clean_body = body.lstrip("\n")
+    return f"---\n{fm_str}\n---\n\n{clean_body}"
+
+
+def extract_title(fm: dict[str, Any], body: str, fallback_stem: str) -> str:
+    if fm.get("title"):
+        return str(fm["title"]).strip()
+    if fm.get("name"):
+        return str(fm["name"]).strip()
+    for line in body.splitlines():
+        s = line.strip()
+        if s.startswith("# "):
+            return s[2:].strip()
+    return fallback_stem.replace("-", " ").replace("_", " ").strip().title()
+
+
+def chunk_markdown(body: str, max_chars: int = 1800, overlap: int = 200) -> list[str]:
+    text = body.strip()
+    if not text:
+        return []
+    sections = re.split(r"(?m)^(?=#{1,3}\s+)", text)
+    chunks: list[str] = []
+    for sec in sections:
+        sec = sec.strip()
+        if not sec:
+            continue
+        if len(sec) <= max_chars:
+            chunks.append(sec)
+            continue
+        start = 0
+        while start < len(sec):
+            end = min(len(sec), start + max_chars)
+            if end < len(sec):
+                nl = sec.rfind("\n\n", start + max_chars // 2, end)
+                if nl > start:
+                    end = nl
+            piece = sec[start:end].strip()
+            if piece:
+                chunks.append(piece)
+            if end >= len(sec):
+                break
+            start = max(end - overlap, start + 1)
+    return chunks
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(65536), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+@dataclass
+class SyncStats:
+    scanned_md: int = 0
+    scanned_images: int = 0
+    indexed_pages: int = 0
+    skipped_unchanged: int = 0
+    embedded_chunks: int = 0
+    embedded_images: int = 0
+    edges_written: int = 0
+    loops_synced: int = 0
+    deleted_pages: int = 0
+    errors: list[str] = None  # type: ignore[assignment]
+
+    def __post_init__(self) -> None:
+        if self.errors is None:
+            self.errors = []
+
+
+def _resolve_target_slug(
+    target_ref: str,
+    schema: SchemaPack,
+    title_to_slug: dict[str, str],
+    default_folder: str | None = None,
+) -> str:
+    ref = target_ref.strip()
+    if ref.endswith(".md"):
+        ref = ref[:-3]
+    if "/" in ref:
+        return "/".join(slugify(part) for part in ref.split("/") if part)
+    key = ref.lower()
+    if key in title_to_slug:
+        return title_to_slug[key]
+    if default_folder:
+        return f"{default_folder.strip('/')}/{slugify(ref)}"
+    return slugify(ref)
+
+
+def _extract_edges_for_page(
+    slug: str,
+    fm: dict[str, Any],
+    body: str,
+    page_type: str,
+    schema: SchemaPack,
+    title_to_slug: dict[str, str],
+) -> list[tuple[str, str, str, str]]:
+    edges: list[tuple[str, str, str, str]] = []
+    tdef = schema.types.get(page_type)
+
+    # 1. Frontmatter typed relations
+    if tdef:
+        for fm_key, relation in tdef.frontmatter_links.items():
+            val = fm.get(fm_key)
+            if not val:
+                continue
+            items = val if isinstance(val, list) else [val]
+            default_dir = None
+            if relation in ("works_at", "with_company"):
+                default_dir = schema.folder_for("company")
+            elif relation in ("attended_by", "founded_by", "owned_by", "authored_by"):
+                default_dir = schema.folder_for("person")
+            elif relation in ("works_on", "about_project", "belongs_to"):
+                default_dir = schema.folder_for("project")
+            for item in items:
+                s_item = str(item).strip()
+                if not s_item:
+                    continue
+                target_slug = _resolve_target_slug(
+                    s_item, schema, title_to_slug, default_folder=default_dir
+                )
+                if target_slug != slug:
+                    edges.append((slug, target_slug, relation, f"frontmatter:{fm_key}"))
+
+    # 2. [[wikilinks]]
+    for m in WIKILINK_RE.finditer(body):
+        raw_target = m.group(1).strip()
+        target_slug = _resolve_target_slug(raw_target, schema, title_to_slug)
+        if target_slug != slug:
+            edges.append((slug, target_slug, "mentions", f"wikilink:{raw_target}"))
+
+    # 3. [text](other.md)
+    for m in MDLINK_RE.finditer(body):
+        rel = m.group(1).strip()
+        if rel.startswith(("http://", "https://")):
+            continue
+        target_slug = _resolve_target_slug(rel, schema, title_to_slug)
+        if target_slug != slug:
+            edges.append((slug, target_slug, "mentions", f"mdlink:{rel}"))
+
+    return edges
+
+
+def extract_open_loops_from_markdown(
+    slug: str,
+    fm: dict[str, Any],
+    body: str,
+    page_type: str,
+) -> list[dict[str, str]]:
+    """Extract follow-ups / checkboxes from Markdown notes so open loops stay up to date."""
+    if page_type == "media":
+        return []
+
+    default_cp = ""
+    for k in ("company", "with_company", "from", "attendees"):
+        val = fm.get(k)
+        if isinstance(val, list) and val:
+            default_cp = str(val[0]).strip()
+            break
+        if isinstance(val, str) and val.strip():
+            default_cp = val.strip()
+            break
+
+    loops: dict[str, dict[str, str]] = {}
+    in_action_section = False
+
+    def infer_owner(text: str) -> str:
+        low = text.lower()
+        if low.startswith(("waiting on ", "waiting for ", "blocked on ")) or "waiting on " in low:
+            return "them"
+        return "me"
+
+    def extract_due(text: str) -> str:
+        m = re.search(r"\b(20\d{2}-\d{2}-\d{2})\b", text)
+        return m.group(1) if m else ""
+
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            in_action_section = bool(ACTION_HEADING_RE.match(stripped))
+            continue
+
+        cb = CHECKBOX_RE.match(line)
+        if cb:
+            mark, item_text = cb.group(1).lower(), cb.group(2).strip()
+            if len(item_text) >= 4:
+                status = "done" if mark == "x" else "open"
+                loops[item_text] = {
+                    "title": item_text[:300],
+                    "owner": infer_owner(item_text),
+                    "counterparty": default_cp[:120],
+                    "status": status,
+                    "due_date": extract_due(item_text),
+                    "source_slug": slug,
+                    "evidence": stripped[:240],
+                }
+            continue
+
+        if in_action_section:
+            bm = BULLET_RE.match(line)
+            if bm:
+                item_text = bm.group(1).strip()
+                if len(item_text) >= 4 and item_text.lower() not in {"none", "n/a", "tbd"}:
+                    loops.setdefault(
+                        item_text,
+                        {
+                            "title": item_text[:300],
+                            "owner": infer_owner(item_text),
+                            "counterparty": default_cp[:120],
+                            "status": "open",
+                            "due_date": extract_due(item_text),
+                            "source_slug": slug,
+                            "evidence": stripped[:240],
+                        },
+                    )
+
+    return list(loops.values())
+
+
+_LOOP_STOPWORDS = {
+    "a", "an", "the", "to", "for", "with", "of", "on", "in", "at", "before", "after", "by", "next", "and"
+}
+
+
+def normalize_loop_title(title: str) -> str:
+    cleaned = re.sub(r"['’]s\b", "", (title or "").lower())
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", cleaned)
+    tokens = [tok for tok in cleaned.split() if tok not in {"a", "an", "the"}]
+    return " ".join(tokens)
+
+
+def loop_content_tokens(title: str) -> set[str]:
+    cleaned = re.sub(r"['’]s\b", "", (title or "").lower())
+    cleaned = re.sub(r"[^a-z0-9\s]", " ", cleaned)
+    return {tok for tok in cleaned.split() if len(tok) > 1 and tok not in _LOOP_STOPWORDS}
+
+
+def loops_match_fuzzy(a: str, b: str) -> bool:
+    na = normalize_loop_title(a)
+    nb = normalize_loop_title(b)
+    if not na or not nb:
+        return False
+    if na == nb:
+        return True
+    ta = loop_content_tokens(a)
+    tb = loop_content_tokens(b)
+    if len(ta) >= 3 and len(tb) >= 3:
+        union = ta | tb
+        if union and (len(ta & tb) / len(union)) >= 0.72:
+            return True
+    return False
+
+
+def _sync_loops_for_page(cur: Any, slug: str, loops: list[dict[str, str]]) -> int:
+    count = 0
+    existing_followups: list[dict[str, Any]] = []
+    if slug != "notes/follow-ups" and any(lp["status"] != "done" for lp in loops):
+        cur.execute(
+            "SELECT id, title, counterparty, due_date FROM open_loops WHERE source_slug = 'notes/follow-ups' AND status = 'open'"
+        )
+        existing_followups = [dict(r) for r in cur.fetchall()]
+    for lp in loops:
+        if lp["status"] == "done":
+            cur.execute(
+                """
+                INSERT INTO open_loops (title, owner, counterparty, status, due_date, source_slug, evidence, closed_at, updated_at)
+                VALUES (%s, %s, %s, 'done', %s, %s, %s, NOW(), NOW())
+                ON CONFLICT (source_slug, title) DO UPDATE SET
+                    status = CASE WHEN open_loops.status = 'dismiss' THEN 'dismiss' ELSE 'done' END,
+                    closed_at = COALESCE(open_loops.closed_at, NOW()),
+                    updated_at = NOW()
+                """,
+                (
+                    lp["title"],
+                    lp["owner"],
+                    lp["counterparty"],
+                    lp["due_date"],
+                    slug,
+                    lp["evidence"],
+                ),
+            )
+        else:
+            cp = lp["counterparty"]
+            due = lp["due_date"]
+            for dup in list(existing_followups):
+                if loops_match_fuzzy(str(dup["title"]), lp["title"]):
+                    if not cp and dup.get("counterparty"):
+                        cp = str(dup["counterparty"])
+                    if not due and dup.get("due_date"):
+                        due = str(dup["due_date"])
+                    cur.execute("DELETE FROM open_loops WHERE id = %s", (dup["id"],))
+                    existing_followups.remove(dup)
+            cur.execute(
+                """
+                INSERT INTO open_loops (title, owner, counterparty, status, due_date, source_slug, evidence, updated_at)
+                VALUES (%s, %s, %s, 'open', %s, %s, %s, NOW())
+                ON CONFLICT (source_slug, title) DO UPDATE SET
+                    counterparty = CASE WHEN EXCLUDED.counterparty != '' THEN EXCLUDED.counterparty ELSE open_loops.counterparty END,
+                    due_date = CASE WHEN EXCLUDED.due_date != '' THEN EXCLUDED.due_date ELSE open_loops.due_date END,
+                    evidence = EXCLUDED.evidence,
+                    updated_at = NOW()
+                """,
+                (
+                    lp["title"],
+                    lp["owner"],
+                    cp,
+                    due,
+                    slug,
+                    lp["evidence"],
+                ),
+            )
+        count += 1
+    open_titles_lower = [
+        str(lp.get("title") or "").strip().lower()
+        for lp in loops
+        if str(lp.get("title") or "").strip() and lp.get("status") != "done"
+    ]
+    if open_titles_lower:
+        cur.execute(
+            """
+            DELETE FROM open_loops
+            WHERE source_slug = %s
+              AND status = 'open'
+              AND LOWER(TRIM(title)) != ALL(%s)
+            """,
+            (slug, open_titles_lower),
+        )
+    else:
+        cur.execute(
+            "DELETE FROM open_loops WHERE source_slug = %s AND status = 'open'",
+            (slug,),
+        )
+    return count
+
+
+def _index_markdown_page(
+    conn: Any,
+    cfg: BrainConfig,
+    schema: SchemaPack,
+    ai: OpenRouterClient | None,
+    path: Path,
+    rel: str,
+    slug: str,
+    title: str,
+    fm: dict[str, Any],
+    body: str,
+    raw: str,
+    mtime_ns: int,
+    fsize: int,
+    page_type: str,
+    title_to_slug: dict[str, str],
+    prev_row: dict[str, Any] | None,
+    *,
+    force: bool,
+    stats: SyncStats,
+) -> None:
+    chash = sha256_text(raw)
+
+    embedded_imgs: list[tuple[str, Path]] = []
+    for alt, img_ref in MDIMAGE_RE.findall(body):
+        if img_ref.startswith(("http://", "https://", "data:")):
+            continue
+        img_path = (path.parent / img_ref).resolve()
+        if img_path.exists() and img_path.suffix.lower() in IMAGE_EXTENSIONS:
+            embedded_imgs.append((alt.strip(), img_path))
+
+    combined_hash = sha256_text(
+        chash + "|" + "|".join(sha256_file(p) for _, p in embedded_imgs)
+    )
+    if (
+        not force
+        and prev_row
+        and prev_row["deleted_at"] is None
+        and prev_row["content_hash"] == combined_hash
+    ):
+        if prev_row.get("file_mtime_ns") != mtime_ns or prev_row.get("file_size") != fsize:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE pages SET file_mtime_ns = %s, file_size = %s WHERE id = %s",
+                    (mtime_ns, fsize, prev_row["id"]),
+                )
+            conn.commit()
+        stats.skipped_unchanged += 1
+        return
+
+    source_origin = str(fm.get("source", "vault"))
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO pages (slug, title, page_type, source_path, source_origin, content, frontmatter, content_hash, file_mtime_ns, file_size, deleted_at, updated_at)
+            VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s, %s, %s, NULL, NOW())
+            ON CONFLICT (slug) DO UPDATE SET
+                title = EXCLUDED.title,
+                page_type = EXCLUDED.page_type,
+                source_path = EXCLUDED.source_path,
+                source_origin = EXCLUDED.source_origin,
+                content = EXCLUDED.content,
+                frontmatter = EXCLUDED.frontmatter,
+                content_hash = EXCLUDED.content_hash,
+                file_mtime_ns = EXCLUDED.file_mtime_ns,
+                file_size = EXCLUDED.file_size,
+                deleted_at = NULL,
+                created_at = CASE WHEN pages.deleted_at IS NOT NULL THEN NOW() ELSE pages.created_at END,
+                updated_at = NOW()
+            RETURNING id
+            """,
+            (
+                slug,
+                title,
+                page_type,
+                rel,
+                source_origin,
+                body,
+                json.dumps(fm, default=str),
+                combined_hash,
+                mtime_ns,
+                fsize,
+            ),
+        )
+        page_id = cur.fetchone()["id"]
+        prev_vecs = {
+            r["content_hash"]: r["embedding"]
+            for r in cur.execute(
+                "SELECT content_hash, embedding FROM chunks WHERE page_id = %s AND embedding IS NOT NULL",
+                (page_id,),
+            ).fetchall()
+        }
+        cur.execute("DELETE FROM chunks WHERE page_id = %s", (page_id,))
+
+        text_chunks = chunk_markdown(body) or [title]
+        chunk_hashes = [sha256_text(ct) for ct in text_chunks]
+        vectors: list[Any] = [prev_vecs.get(ch) for ch in chunk_hashes]
+        missing_idx = [i for i, v in enumerate(vectors) if v is None]
+        if ai and missing_idx:
+            try:
+                new_vecs = ai.embed_texts([text_chunks[i] for i in missing_idx])
+                if len(new_vecs) != len(missing_idx):
+                    raise ValueError(
+                        f"embedding count mismatch for {slug}: expected {len(missing_idx)}, got {len(new_vecs)}"
+                    )
+                for pos, vec_val in zip(missing_idx, new_vecs, strict=True):
+                    vectors[pos] = vec_val
+            except Exception as exc:
+                stats.errors.append(f"embed text {slug}: {exc}")
+
+        for idx, (chunk_text, chash_chunk) in enumerate(zip(text_chunks, chunk_hashes, strict=True)):
+            vec = vectors[idx] if idx < len(vectors) else None
+            cur.execute(
+                """
+                INSERT INTO chunks (page_id, chunk_index, modality, chunk_text, embedding, embedding_model, content_hash)
+                VALUES (%s, %s, 'text', %s, %s, %s, %s)
+                """,
+                (
+                    page_id,
+                    idx,
+                    chunk_text,
+                    vec,
+                    cfg.models.embedding,
+                    chash_chunk,
+                ),
+            )
+            if vec is not None:
+                stats.embedded_chunks += 1
+
+        for img_idx, (alt, img_path) in enumerate(embedded_imgs):
+            ihash = sha256_file(img_path)
+            img_vec = prev_vecs.get(ihash)
+            caption = alt or f"Image {img_path.name} in {title}"
+            if ai and img_vec is None:
+                if not alt and cfg.vision_auto_caption:
+                    try:
+                        desc = ai.describe_image(img_path)
+                        if desc and desc.strip():
+                            caption = f"{img_path.name} in {title}: {desc.strip()}"
+                    except Exception as exc:
+                        logger.debug("Auto-caption skipped for %s: %s", img_path.name, exc)
+                try:
+                    img_vec = ai.embed_image(img_path, caption=caption)
+                except Exception as exc:
+                    stats.errors.append(f"embed image {img_path.name}: {exc}")
+            cur.execute(
+                """
+                INSERT INTO chunks (page_id, chunk_index, modality, chunk_text, media_path, embedding, embedding_model, content_hash)
+                VALUES (%s, %s, 'image', %s, %s, %s, %s, %s)
+                """,
+                (
+                    page_id,
+                    1000 + img_idx,
+                    caption,
+                    str(img_path),
+                    img_vec,
+                    cfg.models.embedding,
+                    ihash,
+                ),
+            )
+            if img_vec is not None:
+                stats.embedded_images += 1
+
+        cur.execute(
+            "DELETE FROM edges WHERE source_slug = %s AND origin IN ('auto', 'frontmatter')",
+            (slug,),
+        )
+        edges = _extract_edges_for_page(slug, fm, body, page_type, schema, title_to_slug)
+        for src, dst, rel_name, ev in edges:
+            origin = "frontmatter" if ev.startswith("frontmatter:") else "auto"
+            cur.execute(
+                """
+                INSERT INTO edges (source_slug, target_slug, relation, evidence, origin)
+                VALUES (%s, %s, %s, %s, %s)
+                ON CONFLICT (source_slug, target_slug, relation) DO UPDATE SET
+                    evidence = EXCLUDED.evidence,
+                    origin = EXCLUDED.origin
+                """,
+                (src, dst, rel_name, ev, origin),
+            )
+            stats.edges_written += 1
+
+        loops = extract_open_loops_from_markdown(slug, fm, body, page_type)
+        stats.loops_synced += _sync_loops_for_page(cur, slug, loops)
+
+    conn.commit()
+    stats.indexed_pages += 1
+
+
+def _index_standalone_image(
+    conn: Any,
+    cfg: BrainConfig,
+    ai: OpenRouterClient | None,
+    img_path: Path,
+    rel: str,
+    slug: str,
+    mtime_ns: int,
+    fsize: int,
+    prev_row: dict[str, Any] | None,
+    *,
+    force: bool,
+    stats: SyncStats,
+) -> None:
+    if (
+        not force
+        and prev_row
+        and prev_row["deleted_at"] is None
+        and prev_row.get("file_mtime_ns") == mtime_ns
+        and prev_row.get("file_size") == fsize
+    ):
+        stats.skipped_unchanged += 1
+        return
+
+    fhash = sha256_file(img_path)
+    if (
+        not force
+        and prev_row
+        and prev_row["deleted_at"] is None
+        and prev_row["content_hash"] == fhash
+    ):
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE pages SET file_mtime_ns = %s, file_size = %s WHERE id = %s",
+                (mtime_ns, fsize, prev_row["id"]),
+            )
+        conn.commit()
+        stats.skipped_unchanged += 1
+        return
+
+    caption = f"Image asset: {img_path.name} ({rel})"
+    if ai and cfg.vision_auto_caption:
+        try:
+            desc = ai.describe_image(img_path)
+            if desc and desc.strip():
+                caption = f"{img_path.name}: {desc.strip()}"
+        except Exception as exc:
+            stats.errors.append(f"caption image {rel}: {exc}")
+
+    mime = mimetypes.guess_type(str(img_path))[0] or "image/png"
+    title = img_path.stem.replace("-", " ").replace("_", " ").strip().title()
+    img_vec = None
+    if ai:
+        try:
+            img_vec = ai.embed_image(img_path, caption=caption)
+        except Exception as exc:
+            stats.errors.append(f"embed standalone image {rel}: {exc}")
+
+    with conn.cursor() as cur:
+        cur.execute(
+            """
+            INSERT INTO pages (slug, title, page_type, source_path, source_origin, content, media_path, media_mime, frontmatter, content_hash, file_mtime_ns, file_size, deleted_at, updated_at)
+            VALUES (%s, %s, 'media', %s, 'vault', %s, %s, %s, %s::jsonb, %s, %s, %s, NULL, NOW())
+            ON CONFLICT (slug) DO UPDATE SET
+                title = EXCLUDED.title,
+                page_type = 'media',
+                source_path = EXCLUDED.source_path,
+                content = EXCLUDED.content,
+                media_path = EXCLUDED.media_path,
+                media_mime = EXCLUDED.media_mime,
+                content_hash = EXCLUDED.content_hash,
+                file_mtime_ns = EXCLUDED.file_mtime_ns,
+                file_size = EXCLUDED.file_size,
+                deleted_at = NULL,
+                created_at = CASE WHEN pages.deleted_at IS NOT NULL THEN NOW() ELSE pages.created_at END,
+                updated_at = NOW()
+            RETURNING id
+            """,
+            (
+                slug,
+                title,
+                rel,
+                caption,
+                str(img_path.resolve()),
+                mime,
+                json.dumps({"media_path": rel, "mime": mime}),
+                fhash,
+                mtime_ns,
+                fsize,
+            ),
+        )
+        page_id = cur.fetchone()["id"]
+        if img_vec is None:
+            prev_c = cur.execute(
+                "SELECT embedding FROM chunks WHERE page_id = %s AND content_hash = %s AND embedding IS NOT NULL LIMIT 1",
+                (page_id, fhash),
+            ).fetchone()
+            if prev_c:
+                img_vec = prev_c["embedding"]
+        cur.execute("DELETE FROM chunks WHERE page_id = %s", (page_id,))
+        cur.execute(
+            """
+            INSERT INTO chunks (page_id, chunk_index, modality, chunk_text, media_path, embedding, embedding_model, content_hash)
+            VALUES (%s, 0, 'image', %s, %s, %s, %s, %s)
+            """,
+            (
+                page_id,
+                caption,
+                str(img_path.resolve()),
+                img_vec,
+                cfg.models.embedding,
+                fhash,
+            ),
+        )
+        if img_vec is not None:
+            stats.embedded_images += 1
+    conn.commit()
+    stats.indexed_pages += 1
+
+
+def sync_single_file(
+    cfg: BrainConfig,
+    file_path: Path,
+    *,
+    embed: bool = True,
+    force: bool = True,
+) -> SyncStats:
+    """Fast path: index and embed a single vault file without walking the entire vault."""
+    stats = SyncStats()
+    vault = cfg.vault_path.resolve()
+    target = file_path.resolve()
+    if not target.exists():
+        return stats
+    try:
+        rel = target.relative_to(vault).as_posix()
+    except ValueError:
+        return sync_vault(cfg, embed=embed, force=False)
+
+    if any(part.startswith(".") for part in target.relative_to(vault).parts):
+        return stats
+
+    schema = load_schema(cfg.schema_path)
+    ai = OpenRouterClient(cfg) if embed and cfg.openrouter_api_key else None
+    ext = target.suffix.lower()
+    mtime_ns, fsize = _file_stat(target)
+
+    with get_conn(cfg) as conn:
+        if ext == ".md":
+            stats.scanned_md = 1
+            slug = rel[:-3]
+            raw = target.read_text(encoding="utf-8", errors="replace")
+            fm, body = parse_markdown(raw)
+            raw_type = fm.get("type")
+            page_type = schema.resolve_type(str(raw_type)) if raw_type else None
+            if not page_type:
+                page_type = schema.infer_type_from_path(rel)
+            title = extract_title(fm, body, target.stem)
+
+            rows = conn.execute(
+                "SELECT slug, title FROM pages WHERE deleted_at IS NULL"
+            ).fetchall()
+            title_to_slug = {r["title"].lower(): r["slug"] for r in rows}
+            title_to_slug[title.lower()] = slug
+            title_to_slug[target.stem.lower()] = slug
+
+            prev_row = conn.execute(
+                "SELECT id, slug, content_hash, file_mtime_ns, file_size, deleted_at FROM pages WHERE slug = %s",
+                (slug,),
+            ).fetchone()
+            _index_markdown_page(
+                conn,
+                cfg,
+                schema,
+                ai,
+                target,
+                rel,
+                slug,
+                title,
+                fm,
+                body,
+                raw,
+                mtime_ns,
+                fsize,
+                page_type,
+                title_to_slug,
+                prev_row,
+                force=force,
+                stats=stats,
+            )
+            for _, img_ref in MDIMAGE_RE.findall(body):
+                if img_ref.startswith(("http://", "https://", "data:")):
+                    continue
+                img_p = (target.parent / img_ref).resolve()
+                if img_p.exists() and img_p.suffix.lower() in IMAGE_EXTENSIONS:
+                    try:
+                        img_rel = img_p.relative_to(vault).as_posix()
+                    except ValueError:
+                        continue
+                    img_slug = f"media/{img_rel}" if not img_rel.startswith("media/") else img_rel
+                    i_mtime, i_size = _file_stat(img_p)
+                    prev_img = conn.execute(
+                        "SELECT id, slug, content_hash, file_mtime_ns, file_size, deleted_at FROM pages WHERE slug = %s",
+                        (img_slug,),
+                    ).fetchone()
+                    _index_standalone_image(
+                        conn,
+                        cfg,
+                        ai,
+                        img_p,
+                        img_rel,
+                        img_slug,
+                        i_mtime,
+                        i_size,
+                        prev_img,
+                        force=False,
+                        stats=stats,
+                    )
+        elif ext in IMAGE_EXTENSIONS:
+            stats.scanned_images = 1
+            slug = f"media/{rel}" if not rel.startswith("media/") else rel
+            prev_row = conn.execute(
+                "SELECT id, slug, content_hash, file_mtime_ns, file_size, deleted_at FROM pages WHERE slug = %s",
+                (slug,),
+            ).fetchone()
+            _index_standalone_image(
+                conn,
+                cfg,
+                ai,
+                target,
+                rel,
+                slug,
+                mtime_ns,
+                fsize,
+                prev_row,
+                force=force,
+                stats=stats,
+            )
+
+    return stats
+
+
+def sync_vault(
+    cfg: BrainConfig,
+    *,
+    embed: bool = True,
+    force: bool = False,
+) -> SyncStats:
+    stats = SyncStats()
+    vault = cfg.vault_path
+    if not vault.exists():
+        vault.mkdir(parents=True, exist_ok=True)
+    schema = load_schema(cfg.schema_path)
+    ai = OpenRouterClient(cfg) if embed and cfg.openrouter_api_key else None
+
+    md_files: list[Path] = []
+    image_files: list[Path] = []
+
+    for p in sorted(vault.rglob("*")):
+        if not p.is_file():
+            continue
+        if any(part.startswith(".") for part in p.relative_to(vault).parts):
+            continue
+        ext = p.suffix.lower()
+        if ext == ".md":
+            md_files.append(p)
+        elif ext in IMAGE_EXTENSIONS:
+            image_files.append(p)
+
+    stats.scanned_md = len(md_files)
+    stats.scanned_images = len(image_files)
+
+    active_slugs: set[str] = set()
+
+    with get_conn(cfg) as conn:
+        existing_rows = conn.execute(
+            "SELECT id, slug, title, content_hash, file_mtime_ns, file_size, deleted_at FROM pages"
+        ).fetchall()
+        existing_by_slug = {row["slug"]: row for row in existing_rows}
+
+        title_to_slug: dict[str, str] = {}
+        for row in existing_rows:
+            if row["deleted_at"] is None:
+                title_to_slug[row["title"].lower()] = row["slug"]
+                title_to_slug[row["slug"].split("/")[-1].lower()] = row["slug"]
+
+        dirty_mds: list[tuple[Path, str, str, str, dict[str, Any], str, str, int, int, str]] = []
+        for path in md_files:
+            rel = path.relative_to(vault).as_posix()
+            slug = rel[:-3]
+            active_slugs.add(slug)
+            mtime_ns, fsize = _file_stat(path)
+            prev = existing_by_slug.get(slug)
+            if (
+                not force
+                and prev is not None
+                and prev["deleted_at"] is None
+                and prev.get("file_mtime_ns") == mtime_ns
+                and prev.get("file_size") == fsize
+            ):
+                stats.skipped_unchanged += 1
+                continue
+
+            raw = path.read_text(encoding="utf-8", errors="replace")
+            fm, body = parse_markdown(raw)
+            raw_type = fm.get("type")
+            page_type = schema.resolve_type(str(raw_type)) if raw_type else None
+            if not page_type:
+                page_type = schema.infer_type_from_path(rel)
+            title = extract_title(fm, body, path.stem)
+            title_to_slug[title.lower()] = slug
+            title_to_slug[path.stem.lower()] = slug
+            dirty_mds.append((path, rel, slug, title, fm, body, raw, mtime_ns, fsize, page_type))
+
+        for path, rel, slug, title, fm, body, raw, mtime_ns, fsize, page_type in dirty_mds:
+            _index_markdown_page(
+                conn,
+                cfg,
+                schema,
+                ai,
+                path,
+                rel,
+                slug,
+                title,
+                fm,
+                body,
+                raw,
+                mtime_ns,
+                fsize,
+                page_type,
+                title_to_slug,
+                existing_by_slug.get(slug),
+                force=force,
+                stats=stats,
+            )
+
+        for img_path in image_files:
+            rel = img_path.relative_to(vault).as_posix()
+            slug = f"media/{rel}" if not rel.startswith("media/") else rel
+            active_slugs.add(slug)
+            mtime_ns, fsize = _file_stat(img_path)
+            _index_standalone_image(
+                conn,
+                cfg,
+                ai,
+                img_path,
+                rel,
+                slug,
+                mtime_ns,
+                fsize,
+                existing_by_slug.get(slug),
+                force=force,
+                stats=stats,
+            )
+
+        for row in existing_rows:
+            if row["deleted_at"] is None and row["slug"] not in active_slugs:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "UPDATE pages SET deleted_at = NOW() WHERE id = %s", (row["id"],)
+                    )
+                conn.commit()
+                stats.deleted_pages += 1
+
+    return stats

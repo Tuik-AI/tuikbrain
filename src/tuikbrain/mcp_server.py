@@ -1,0 +1,934 @@
+from __future__ import annotations
+
+import functools
+import json
+import logging
+import re
+from dataclasses import asdict
+from pathlib import Path
+from typing import Any
+
+try:
+    from mcp.server.mcpserver import MCPServer as _MCPServer
+except ImportError:  # pragma: no cover - mcp v1 fallback
+    from mcp.server.fastmcp import FastMCP as _MCPServer  # type: ignore[attr-defined, no-redef]
+from mcp.types import ToolAnnotations
+
+from tuikbrain.billing import ProviderCreditsError, credits_error_payload
+from tuikbrain.config import load_config
+from tuikbrain.decision_router import resolve_provider_and_alias
+from tuikbrain.errors import friendly_error_message, friendly_sync_issue_detailed
+from tuikbrain.connectors.composio_ingest import (
+    has_composio,
+    list_all_composio_accounts,
+    list_composio_accounts,
+    remove_composio_account,
+    start_composio_connect,
+)
+from tuikbrain.connectors.creds import get_cursor
+from tuikbrain.connectors.fireflies_ingest import (
+    connect_fireflies,
+    finish_fireflies_oauth,
+    start_fireflies_oauth,
+)
+from tuikbrain.connectors.google_ingest import finish_google_paste, start_google_auth
+from tuikbrain.connectors.granola_ingest import (
+    connect_granola,
+    finish_granola_oauth,
+    start_granola_oauth,
+)
+from tuikbrain.connectors.notion_ingest import (
+    connect_notion,
+    finish_notion_oauth,
+    start_notion_oauth,
+)
+from tuikbrain.connectors.voice_ingest import capture_voice_note
+from tuikbrain.db import ensure_timeline_table, get_conn
+from tuikbrain.dream import format_dream_markdown, run_dream
+from tuikbrain.enrich import enrich_entity, lookup_contact, suggest_enrichment_candidates
+from tuikbrain.maintain import build_connected_sources_status, generate_digest, run_doctor, run_ingest
+from tuikbrain.proactive import _build_reconnect_url, run_weekly_review
+from tuikbrain.schema import customize_brain, load_schema
+from tuikbrain.search import (
+    add_link,
+    append_page,
+    edit_page,
+    forget_page,
+    get_graph,
+    get_page,
+    manage_loops,
+    page_history,
+    remember,
+    restore_page,
+    search,
+    think,
+    undo_last_change,
+)
+
+logger = logging.getLogger(__name__)
+
+_SERVER_INSTRUCTIONS = (
+    "Use brain_search or brain_think before answering questions about the user's notes, "
+    "emails, meetings, contacts, images, or open follow-ups. Use brain_remember or "
+    "brain_capture_voice to save new context, brain_edit or brain_append to update existing "
+    "items, and brain_connect when the user wants to link an external app."
+)
+
+_TOOL_REGISTRY: list[tuple[Any, ToolAnnotations | None]] = []
+
+
+def _brain_tool(*, read_only: bool = False) -> Any:
+    annotations = (
+        ToolAnnotations(read_only_hint=True, destructive_hint=False)
+        if read_only
+        else None
+    )
+
+    def _decorator(fn: Any) -> Any:
+        @functools.wraps(fn)
+        def _wrapped(*args: Any, **kwargs: Any) -> Any:
+            try:
+                return fn(*args, **kwargs)
+            except ProviderCreditsError as exc:
+                return json.dumps(credits_error_payload(exc), indent=2)
+            except Exception as exc:
+                return json.dumps(
+                    {
+                        "status": "unavailable",
+                        "error": friendly_error_message(exc),
+                    },
+                    indent=2,
+                )
+
+        _TOOL_REGISTRY.append((_wrapped, annotations))
+        return _wrapped
+
+    return _decorator
+
+
+def register_brain_tools(server: _MCPServer) -> None:
+    """Attach every registered brain_* tool to an MCPServer instance."""
+    for tool_fn, tool_ann in _TOOL_REGISTRY:
+        if tool_ann is not None:
+            server.tool(annotations=tool_ann)(tool_fn)
+        else:
+            server.tool()(tool_fn)
+
+
+def create_mcp_server(
+    *,
+    auth: Any = None,
+    auth_server_provider: Any = None,
+    token_verifier: Any = None,
+) -> _MCPServer:
+    """Construct a Tuik Brain MCPServer instance (optionally with OAuth 2.1)."""
+    kwargs: dict[str, Any] = {"instructions": _SERVER_INSTRUCTIONS}
+    if auth is not None:
+        kwargs["auth"] = auth
+    if auth_server_provider is not None:
+        kwargs["auth_server_provider"] = auth_server_provider
+    if token_verifier is not None:
+        kwargs["token_verifier"] = token_verifier
+    server = _MCPServer("tuikbrain", **kwargs)
+    register_brain_tools(server)
+    return server
+
+_STRIP_MCP_KEYS = {
+    "cred_file",
+    "vault_path",
+    "trash_path",
+    "path",
+    "source_path",
+    "model",
+}
+_HOST_PATH_RE = re.compile(r"/(?:root|home/[^/\s]+|usr/local|etc)/[^\s\"']*")
+_HERMES_RE = re.compile(r"\bhermes(?:[-_\s]+agent)?\b", flags=re.IGNORECASE)
+
+
+def _rel_media(val: Any, vault_path: Path) -> str | None:
+    if not val:
+        return None
+    s = str(val).strip()
+    if not s:
+        return None
+    if s.startswith(("http://", "https://", "data:")):
+        return s
+    try:
+        rel = Path(s).resolve().relative_to(vault_path.resolve()).as_posix()
+        return rel
+    except Exception:
+        return Path(s).name
+
+
+def _sanitize_mcp(obj: Any, vault_path: Path) -> Any:
+    """Strip internal filesystem paths, credential locations, model IDs, framework names, and CLI strings."""
+    if isinstance(obj, list):
+        return [_sanitize_mcp(item, vault_path) for item in obj]
+    if isinstance(obj, dict):
+        cleaned: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in _STRIP_MCP_KEYS:
+                continue
+            if k == "media_path":
+                rel = _rel_media(v, vault_path)
+                if rel:
+                    cleaned["media_ref"] = rel
+                    if not rel.startswith(("http://", "https://", "data:")):
+                        cleaned["attach_directive"] = f"MEDIA:{rel}"
+                continue
+            if k == "next_step" and isinstance(v, str):
+                cleaned[k] = _sanitize_mcp(v, vault_path)
+                continue
+            cleaned[k] = _sanitize_mcp(v, vault_path)
+        return cleaned
+    if isinstance(obj, str):
+        s = re.sub(r"\s*\(or run:.*?\)\.?", ".", obj)
+        s = re.sub(r"Run `tuikbrain [^`]+`", "Start the connection step again", s)
+        s = _HOST_PATH_RE.sub("[local]", s)
+        s = _HERMES_RE.sub("Tuik Brain", s)
+        return s
+    return obj
+
+
+def _dump_mcp(data: Any, vault_path: Path) -> str:
+    return json.dumps(_sanitize_mcp(data, vault_path), indent=2, default=str)
+
+
+@_brain_tool(read_only=True)
+def brain_search(
+    query: str = "",
+    image_path: str = "",
+    page_type: str = "",
+    modality: str = "",
+    exact: bool = False,
+    limit: int = 8,
+) -> str:
+    """Search saved notes, meetings, contacts, projects, and images by text, image, or both.
+
+    - Default (`exact=False`): smart meaning + keyword + connection search across notes and images.
+    - Exact mode (`exact=True`): literal character-for-character match for emails, phone numbers, URLs, IDs, or exact quotes.
+    - When a hit includes `attach_directive` (e.g. `MEDIA:media/img_...`), put that line verbatim on its own line in your reply to attach the saved image directly in chat.
+    """
+    cfg = load_config()
+    res = search(
+        cfg,
+        query=query or None,
+        image=image_path or None,
+        page_type=page_type or None,
+        modality=modality or None,
+        exact=exact,
+        limit=limit,
+    )
+    return _dump_mcp(
+        {
+            "query": res.query,
+            "exact": res.exact,
+            "total_matches": res.total_matches,
+            "complete": res.complete,
+            "hits": [asdict(h) for h in res.hits],
+        },
+        cfg.vault_path,
+    )
+
+
+@_brain_tool(read_only=True)
+def brain_think(question: str, image_path: str = "", fast: bool = False, limit: int = 8) -> str:
+    """Synthesize a cited answer across saved notes, meetings, contacts, and images, highlighting any gaps."""
+    cfg = load_config()
+    res = think(cfg, question, image=image_path or None, fast=fast, limit=limit)
+    return _dump_mcp(res, cfg.vault_path)
+
+
+@_brain_tool()
+def brain_remember(
+    content: str,
+    title: str = "",
+    page_type: str = "note",
+    slug: str = "",
+    image_path: str = "",
+) -> str:
+    """Save a new note, person, company, project, meeting, idea, research item, or image into Tuik Brain.
+
+    For spoken voice notes or audio memos, use `brain_capture_voice` instead so takeaways, contacts, and open follow-ups are structured automatically. Prefer `brain_edit` or `brain_append` when updating an existing note. Any `- [ ]` action items inside the note sync to open follow-ups automatically (do not call `brain_loops` add again for the same items).
+    """
+    cfg = load_config()
+    res = remember(
+        cfg,
+        content,
+        title=title or None,
+        page_type=page_type,
+        slug=slug or None,
+        image_path=image_path or None,
+    )
+    return _dump_mcp(res, cfg.vault_path)
+
+
+@_brain_tool()
+def brain_edit(
+    slug: str,
+    old_text: str,
+    new_text: str,
+    replace_all: bool = False,
+    reason: str = "edit",
+) -> str:
+    """Update specific wording inside an existing note (automatically saves an undo snapshot first)."""
+    cfg = load_config()
+    try:
+        return _dump_mcp(
+            edit_page(cfg, slug, old_text, new_text, replace_all=replace_all, reason=reason),
+            cfg.vault_path,
+        )
+    except Exception as exc:
+        return _dump_mcp({"error": str(exc)}, cfg.vault_path)
+
+
+@_brain_tool()
+def brain_append(
+    slug: str,
+    text: str,
+    section: str = "",
+    timestamp: bool = False,
+    reason: str = "append",
+) -> str:
+    """Add new notes or bullets to an existing item (optionally under a named section heading), with automatic undo history."""
+    cfg = load_config()
+    try:
+        return _dump_mcp(
+            append_page(cfg, slug, text, section=section, timestamp=timestamp, reason=reason),
+            cfg.vault_path,
+        )
+    except Exception as exc:
+        return _dump_mcp({"error": str(exc)}, cfg.vault_path)
+
+
+@_brain_tool()
+def brain_forget(slug: str, reason: str = "archived") -> str:
+    """Archive/remove a duplicate or unwanted item from active search (safely reversible via restore)."""
+    cfg = load_config()
+    try:
+        return _dump_mcp(forget_page(cfg, slug, reason=reason), cfg.vault_path)
+    except Exception as exc:
+        return _dump_mcp({"error": str(exc)}, cfg.vault_path)
+
+
+@_brain_tool()
+def brain_restore(slug: str) -> str:
+    """Bring back a previously archived/removed item into active search."""
+    cfg = load_config()
+    try:
+        return _dump_mcp(restore_page(cfg, slug), cfg.vault_path)
+    except Exception as exc:
+        return _dump_mcp({"error": str(exc)}, cfg.vault_path)
+
+
+@_brain_tool()
+def brain_history(
+    slug: str,
+    action: str = "list",
+    version_id: int = 0,
+    limit: int = 15,
+) -> str:
+    """View past saved versions of a note or undo/roll back to an earlier version (`list`, `view`, `revert`)."""
+    cfg = load_config()
+    try:
+        return _dump_mcp(
+            page_history(cfg, slug, action=action, version_id=version_id, limit=limit),
+            cfg.vault_path,
+        )
+    except Exception as exc:
+        return _dump_mcp({"error": str(exc)}, cfg.vault_path)
+
+
+@_brain_tool(read_only=True)
+def brain_get(slug: str) -> str:
+    """Read the full content and relationships of a saved item by title or identifier."""
+    cfg = load_config()
+    page = get_page(cfg, slug)
+    if not page:
+        return _dump_mcp({"error": f"Item not found: {slug}"}, cfg.vault_path)
+    try:
+        with get_conn(cfg) as conn:
+            ensure_timeline_table(conn)
+            tl = conn.execute(
+                """
+                SELECT fact_date, category, summary, source_slug
+                FROM timeline_facts
+                WHERE entity_slug = %s
+                ORDER BY fact_date DESC, id DESC
+                LIMIT 15
+                """,
+                (page["slug"],),
+            ).fetchall()
+            if tl:
+                page["timeline"] = [dict(r) for r in tl]
+    except Exception as exc:
+        logger.debug("Timeline lookup failed for %s: %s", page["slug"], exc)
+    return _dump_mcp(page, cfg.vault_path)
+
+
+@_brain_tool()
+def brain_link(
+    source_slug: str,
+    target_slug: str,
+    relation: str = "related_to",
+    evidence: str = "manual",
+) -> str:
+    """Connect two people, companies, projects, meetings, or notes with a clear relationship."""
+    cfg = load_config()
+    return _dump_mcp(add_link(cfg, source_slug, target_slug, relation, evidence), cfg.vault_path)
+
+
+@_brain_tool()
+def brain_undo() -> str:
+    """Undo the single most recent save, edit, archive, or follow-up update in Tuik Brain — no note name or version ID needed."""
+    cfg = load_config()
+    return _dump_mcp(undo_last_change(cfg), cfg.vault_path)
+
+
+@_brain_tool(read_only=True)
+def brain_graph(
+    slug: str,
+    direction: str = "both",
+    depth: int = 2,
+    relation: str = "",
+    limit: int = 40,
+) -> str:
+    """Explore everything connected to a person, company, project, meeting, or note across 1-3 hops."""
+    cfg = load_config()
+    return _dump_mcp(
+        get_graph(cfg, slug, direction=direction, depth=depth, relation=relation, limit=limit),
+        cfg.vault_path,
+    )
+
+
+@_brain_tool()
+def brain_loops(
+    action: str = "list",
+    status: str = "open",
+    owner: str = "",
+    counterparty: str = "",
+    title: str = "",
+    due_date: str = "",
+    source_slug: str = "",
+    loop_id: int = 0,
+    limit: int = 30,
+) -> str:
+    """Manage open commitments, action items, and waiting-on follow-ups (`list`, `add`, `done`, `dismiss`, `reopen`). Do not call `add` for action items already included as `- [ ]` checkboxes in `brain_remember` or extracted by `brain_capture_voice` — those sync automatically."""
+    cfg = load_config()
+    try:
+        return _dump_mcp(
+            manage_loops(
+                cfg,
+                action=action,
+                status=status,
+                owner=owner,
+                counterparty=counterparty,
+                title=title,
+                due_date=due_date,
+                source_slug=source_slug,
+                loop_id=loop_id,
+                limit=limit,
+            ),
+            cfg.vault_path,
+        )
+    except Exception as exc:
+        return _dump_mcp({"error": str(exc)}, cfg.vault_path)
+
+
+@_brain_tool()
+def brain_enrich(
+    slug_or_name: str,
+    email: str = "",
+    phone: str = "",
+    linkedin_url: str = "",
+    x_handle: str = "",
+    domain: str = "",
+    company: str = "",
+    include_phone: bool = False,
+    include_personal_email: bool = False,
+    deep: bool = False,
+    force: bool = False,
+) -> str:
+    """Research and enrich a person or company profile while keeping personal assessment notes untouched. Optional flags include_phone, include_personal_email, and deep stay off by default to avoid extra lookup costs."""
+    cfg = load_config()
+    res = enrich_entity(
+        cfg,
+        slug_or_name,
+        email=email or None,
+        phone=phone or None,
+        linkedin_url=linkedin_url or None,
+        x_handle=x_handle or None,
+        domain=domain or None,
+        company=company or None,
+        include_phone=include_phone,
+        include_personal_email=include_personal_email,
+        deep=deep,
+        force=force,
+    )
+    return _dump_mcp(res, cfg.vault_path)
+
+
+@_brain_tool(read_only=True)
+def brain_enrichment_candidates(limit: int = 10, category: str = "") -> str:
+    """List contacts or companies with missing information and suggest safe enrichment strategies for each."""
+    cfg = load_config()
+    res = suggest_enrichment_candidates(
+        cfg,
+        limit=limit,
+        page_type=category.strip().lower() or None,
+    )
+    return _dump_mcp(res, cfg.vault_path)
+
+
+@_brain_tool(read_only=True)
+def brain_lookup_contact(
+    name: str,
+    company: str = "",
+    email: str = "",
+    phone: str = "",
+    linkedin_url: str = "",
+    x_handle: str = "",
+    domain: str = "",
+    role: str = "",
+    include_phone: bool = False,
+    include_personal_email: bool = False,
+    deep: bool = False,
+    category: str = "person",
+) -> str:
+    """Look up a person or company's LinkedIn, X, role, and recent posts on demand without saving to Tuik Brain. Optional flags include_phone, include_personal_email, and deep stay off by default."""
+    cfg = load_config()
+    res = lookup_contact(
+        cfg,
+        name,
+        company=company or None,
+        email=email or None,
+        phone=phone or None,
+        linkedin_url=linkedin_url or None,
+        x_handle=x_handle or None,
+        domain=domain or None,
+        role=role or None,
+        include_phone=include_phone,
+        include_personal_email=include_personal_email,
+        deep=deep,
+        category=category.strip().lower() or "person",
+    )
+    return _dump_mcp(res, cfg.vault_path)
+
+
+@_brain_tool()
+def brain_ingest() -> str:
+    """Sync new items from connected apps (Google, Fireflies, Notion, Granola) and refresh saved notes and media."""
+    cfg = load_config()
+    return _dump_mcp(run_ingest(cfg), cfg.vault_path)
+
+
+@_brain_tool(read_only=True)
+def brain_schema() -> str:
+    """Show the active categories and relationship types used to organize Tuik Brain."""
+    cfg = load_config()
+    s = load_schema(cfg.schema_path)
+    return _dump_mcp(
+        {
+            "description": s.description,
+            "categories": {k: asdict(v) for k, v in s.types.items()},
+            "relations": s.relations,
+        },
+        cfg.vault_path,
+    )
+
+
+@_brain_tool()
+def brain_customize(
+    action: str = "show",
+    category: str = "",
+    folder: str = "",
+    description: str = "",
+    aliases: list[str] | None = None,
+    enrichable: bool | None = None,
+    search_boost: float | None = None,
+    relation_name: str = "",
+    inverse_relation: str = "",
+    frontmatter_field: str = "",
+    enrichment_sections: list[str] | None = None,
+    protected_sections: list[str] | None = None,
+) -> str:
+    """View or customize how Tuik Brain organizes categories, relationships, and contact research sections.
+
+    Actions:
+    - `show`: list all current categories, relationship types, and contact/company research sections.
+    - `add_category` / `update_category`: add or update a category (e.g. `category="deal"`, `description="Sales pipeline deals"`, `aliases=["opportunity"]`).
+    - `remove_category`: remove a custom category (keeps existing notes safe).
+    - `add_relation`: add a relationship type (e.g. `relation_name="invested_in"`).
+    - `set_enrichment_sections`: customize sections researched for `person` or `company` profiles (e.g. `category="company"`, `enrichment_sections=["Overview", "Buying Signals", "Recent News"]`).
+    """
+    cfg = load_config()
+    try:
+        res = customize_brain(
+            cfg.schema_path,
+            cfg.enrichment_path,
+            cfg.vault_path,
+            action=action,
+            category=category,
+            folder=folder,
+            description=description,
+            aliases=aliases,
+            enrichable=enrichable,
+            search_boost=search_boost,
+            relation_name=relation_name,
+            inverse_relation=inverse_relation,
+            frontmatter_field=frontmatter_field,
+            enrichment_sections=enrichment_sections,  # type: ignore[arg-type]
+            protected_sections=protected_sections,
+        )
+        return _dump_mcp(res, cfg.vault_path)
+    except Exception as exc:
+        return _dump_mcp({"error": str(exc)}, cfg.vault_path)
+
+
+@_brain_tool(read_only=True)
+def brain_list(page_type: str = "", limit: int = 50) -> str:
+    """List saved notes, meetings, people, companies, projects, custom categories, and images."""
+    cfg = load_config()
+    schema = load_schema(cfg.schema_path)
+    resolved_type = schema.resolve_type(page_type) if page_type.strip() else None
+    with get_conn(cfg) as conn:
+        if resolved_type or page_type.strip():
+            rows = conn.execute(
+                """
+                SELECT slug, title, page_type, media_path, updated_at
+                FROM pages
+                WHERE deleted_at IS NULL AND page_type = %s
+                ORDER BY updated_at DESC
+                LIMIT %s
+                """,
+                (resolved_type or page_type.strip(), max(1, min(limit, 200))),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT slug, title, page_type, media_path, updated_at
+                FROM pages
+                WHERE deleted_at IS NULL
+                ORDER BY updated_at DESC
+                LIMIT %s
+                """,
+                (max(1, min(limit, 200)),),
+            ).fetchall()
+    return _dump_mcp([dict(r) for r in rows], cfg.vault_path)
+
+
+@_brain_tool(read_only=True)
+def brain_doctor() -> str:
+    """Check overall readiness of Tuik Brain storage, search index, connected apps, and open follow-ups."""
+    cfg = load_config()
+    doc = run_doctor(cfg)
+    safe_summary = {
+        "healthy": doc.get("healthy", False),
+        "storage_ready": bool(doc.get("vault_exists") and doc.get("db_ok")),
+        "search_ready": bool(doc.get("pgvector_ok")),
+        "ai_ready": bool(doc.get("openrouter_key_set")),
+        "contact_research_ready": bool(doc.get("treg_token_set")),
+        "categories": doc.get("schema_types", []),
+        "counts": {
+            "saved_items": (doc.get("stats") or {}).get("pages", 0),
+            "images": (doc.get("stats") or {}).get("media_pages", 0),
+            "connections": (doc.get("stats") or {}).get("edges", 0),
+            "open_follow_ups": (doc.get("stats") or {}).get("open_loops", 0),
+        },
+    }
+    return _dump_mcp(safe_summary, cfg.vault_path)
+
+
+_TOOLKIT_PUBLIC_ALIASES = {"granola_mcp": "granola"}
+_COMPOSIO_DIRECT_TOOLKITS = frozenset(
+    {"gmail", "googlecalendar", "outlook", "googledrive", "slack", "hubspot", "clickup"}
+)
+
+
+def _collect_sync_issues(cfg: Any) -> tuple[dict[str, str], list[str]]:
+    sync_issues: dict[str, str] = {}
+    needs_reconnect: list[str] = []
+    try:
+        ingest_status, _ = get_cursor(cfg, "ingest:last_status")
+        if not isinstance(ingest_status, dict):
+            return sync_issues, needs_reconnect
+        for pname, entry in ingest_status.items():
+            if not isinstance(entry, dict):
+                continue
+            st = str(entry.get("status") or "").lower()
+            if st not in {"error", "partial_error"}:
+                continue
+            raw_err = str(entry.get("error") or "")
+            clean_name = _TOOLKIT_PUBLIC_ALIASES.get(
+                str(pname).removeprefix("composio:"),
+                str(pname).removeprefix("composio:"),
+            )
+            issue = friendly_sync_issue_detailed(raw_err, cfg=cfg, provider_name=clean_name)
+            friendly = str(issue["summary"])
+            sync_issues[clean_name] = friendly
+            if (
+                issue["needs_reconnect"]
+                or "expired" in friendly
+                or "sign in again" in friendly
+            ) and clean_name not in needs_reconnect:
+                needs_reconnect.append(clean_name)
+    except Exception as exc:
+        logger.debug("Failed reading ingest:last_status for connections check: %s", exc)
+    return sync_issues, needs_reconnect
+
+
+def _build_reconnect_maps(
+    needs_reconnect: list[str],
+    *,
+    composio_ready: bool,
+) -> tuple[dict[str, str], dict[str, str]]:
+    reconnect_links: dict[str, str] = {}
+    reconnect_modes: dict[str, str] = {}
+    for pname in needs_reconnect:
+        url = _build_reconnect_url({"provider": pname, "ok": False, "transient": False})
+        if not url:
+            continue
+        reconnect_links[pname] = url
+        reconnect_modes[pname] = (
+            "paste_or_api_key"
+            if not composio_ready and pname in {"granola", "fireflies", "notion"}
+            else "one_click"
+        )
+    return reconnect_links, reconnect_modes
+
+
+def _format_public_accounts(comp_all: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
+    return {
+        _TOOLKIT_PUBLIC_ALIASES.get(slug, slug): [
+            {
+                "id": a.get("id"),
+                "alias": a.get("alias"),
+                "active": bool(a.get("active")),
+                "status": a.get("status"),
+            }
+            for a in accs
+        ]
+        for slug, accs in comp_all.items()
+        if accs
+    }
+
+
+@_brain_tool(read_only=True)
+def brain_connections() -> str:
+    """Check which external apps (Gmail, Google Calendar, Outlook, Google Drive, Notion, Slack, HubSpot, ClickUp, Granola, Fireflies) are connected."""
+    cfg = load_config()
+    doc = run_doctor(cfg)
+    comp_accounts: dict[str, dict[str, Any]] = {}
+    comp_all: dict[str, list[dict[str, Any]]] = {}
+    composio_ready = has_composio()
+    if composio_ready:
+        try:
+            comp_all = list_all_composio_accounts()
+            comp_accounts = list_composio_accounts()
+        except Exception as exc:
+            logger.debug("Composio accounts lookup failed: %s", exc)
+            comp_accounts = {}
+            comp_all = {}
+    apps = build_connected_sources_status(comp_accounts)
+    stats = doc.get("stats") or {}
+    sync_issues, needs_reconnect = _collect_sync_issues(cfg)
+    reconnect_links, reconnect_modes = _build_reconnect_maps(
+        needs_reconnect,
+        composio_ready=composio_ready,
+    )
+    return _dump_mcp(
+        {
+            "any_connected": any(apps.values()),
+            "one_click_google_ready": composio_ready,
+            "apps": apps,
+            "sync_issues": sync_issues,
+            "needs_reconnect": needs_reconnect,
+            "reconnect_links": reconnect_links,
+            "reconnect_modes": reconnect_modes,
+            "accounts": _format_public_accounts(comp_all),
+            "categories": doc.get("schema_types", []),
+            "saved_items": stats.get("pages", 0),
+            "open_follow_ups": stats.get("open_loops", 0),
+            "healthy": doc.get("healthy", False) and not sync_issues,
+        },
+        cfg.vault_path,
+    )
+
+
+def _connect_hybrid_provider(
+    *,
+    code: str,
+    key: str,
+    composio_slug: str,
+    alias: str | None,
+    finish_oauth_fn: Any,
+    connect_key_fn: Any,
+    start_oauth_fn: Any,
+) -> dict[str, Any]:
+    if code:
+        return dict(finish_oauth_fn(code))
+    if key:
+        return dict(connect_key_fn(key))
+    if has_composio():
+        return dict(start_composio_connect(composio_slug, alias=alias))
+    return dict(start_oauth_fn(paste_mode=True))
+
+
+@_brain_tool()
+def brain_connect(
+    provider: str,
+    key: str = "",
+    code: str = "",
+    client_json_path: str = "",
+    alias: str = "",
+) -> str:
+    """Connect a supported app (gmail, google_calendar, calendar, google, outlook, google_drive, notion, slack, hubspot, clickup, granola, or fireflies). Optional alias (e.g. 'work', 'personal', 'client') labels additional accounts — unlimited Google, Outlook, and Calendar accounts supported."""
+    cfg = load_config()
+    resolved = resolve_provider_and_alias(cfg, provider)
+    prov = resolved["provider"] or provider.strip().lower()
+    clean_alias = alias.strip() or resolved["alias"] or None
+    hybrid_providers = {
+        "granola": ("granola_mcp", finish_granola_oauth, connect_granola, start_granola_oauth),
+        "fireflies": ("fireflies", finish_fireflies_oauth, connect_fireflies, start_fireflies_oauth),
+        "notion": ("notion", finish_notion_oauth, connect_notion, start_notion_oauth),
+    }
+    try:
+        if prov in _COMPOSIO_DIRECT_TOOLKITS:
+            return _dump_mcp(start_composio_connect(prov, alias=clean_alias), cfg.vault_path)
+        if prov == "google":
+            if code:
+                res = finish_google_paste(code)
+            elif has_composio() and not client_json_path:
+                res = {
+                    "status": "awaiting_user_authorization",
+                    "provider": "google",
+                    "gmail": start_composio_connect("gmail", alias=clean_alias),
+                    "google_calendar": start_composio_connect("googlecalendar", alias=clean_alias),
+                    "instructions": "Open each link below to sign in with Google for Gmail and Google Calendar. No setup or codes needed — once approved, they activate automatically.",
+                }
+            else:
+                res = start_google_auth(client_json_path=client_json_path or None, paste_mode=True)
+            return _dump_mcp(res, cfg.vault_path)
+        if prov in hybrid_providers:
+            cslug, finish_fn, connect_fn, start_fn = hybrid_providers[prov]
+            res = _connect_hybrid_provider(
+                code=code,
+                key=key,
+                composio_slug=cslug,
+                alias=clean_alias,
+                finish_oauth_fn=finish_fn,
+                connect_key_fn=connect_fn,
+                start_oauth_fn=start_fn,
+            )
+            return _dump_mcp(res, cfg.vault_path)
+    except ProviderCreditsError:
+        raise
+    except Exception as exc:
+        return _dump_mcp({"error": friendly_error_message(exc, context=f"connect {provider}")}, cfg.vault_path)
+    return _dump_mcp(
+        {
+            "error": f"'{provider}' isn't a supported app yet. Supported apps: Gmail, Google Calendar, Outlook, Google Drive, Notion, Slack, HubSpot, ClickUp, Granola, and Fireflies."
+        },
+        cfg.vault_path,
+    )
+
+
+@_brain_tool()
+def brain_disconnect(provider: str, account_id: str = "") -> str:
+    """Disconnect a specific connected app account (useful when managing multiple Gmail, Outlook, or Calendar accounts)."""
+    cfg = load_config()
+    try:
+        from tuikbrain.connectors.composio_ingest import _normalize_toolkit
+
+        resolved = resolve_provider_and_alias(cfg, provider)
+        slug = _normalize_toolkit(resolved["provider"] or provider, cfg=cfg)
+        accs = list_all_composio_accounts().get(slug) or []
+        aid = account_id.strip()
+        if not aid and resolved["alias"]:
+            alias_low = resolved["alias"].lower()
+            matched = [a for a in accs if str(a.get("alias") or "").strip().lower() == alias_low]
+            if len(matched) == 1:
+                aid = str(matched[0]["id"])
+        if not aid:
+            active = [a for a in accs if a.get("active")]
+            if len(active) == 1:
+                aid = str(active[0]["id"])
+            elif len(active) > 1:
+                return _dump_mcp(
+                    {
+                        "error": f"Multiple {slug} accounts are connected. Specify account_id to disconnect.",
+                        "accounts": active,
+                    },
+                    cfg.vault_path,
+                )
+            elif len(accs) == 1:
+                aid = str(accs[0]["id"])
+            else:
+                return _dump_mcp({"error": f"No {slug} account is currently connected."}, cfg.vault_path)
+        return _dump_mcp(remove_composio_account(slug, aid), cfg.vault_path)
+    except ProviderCreditsError:
+        raise
+    except Exception as exc:
+        return _dump_mcp({"error": friendly_error_message(exc, context=f"disconnect {provider}")}, cfg.vault_path)
+
+
+@_brain_tool()
+def brain_digest(hours: int = 24, sync_first: bool = False) -> str:
+    """Get a plain-English daily summary of what was synced/ingested, researched, and open follow-ups."""
+    cfg = load_config()
+    return _dump_mcp(
+        generate_digest(cfg, hours=hours, run_sync_first=sync_first),
+        cfg.vault_path,
+    )
+
+
+@_brain_tool(read_only=True)
+def brain_weekly_review(days: int = 7) -> str:
+    """Get a plain-English weekly review and Brain Health tidy-up (duplicate contacts, old follow-ups, and app connection status)."""
+    cfg = load_config()
+    return _dump_mcp(
+        run_weekly_review(cfg, days=days),
+        cfg.vault_path,
+    )
+
+
+@_brain_tool()
+def brain_dream(days: int = 7, apply: bool = True) -> str:
+    """Run a knowledge synthesis pass across recent notes: link mentioned people/companies, spot contradictions, record dated timeline updates, and organize misfiled notes."""
+    cfg = load_config()
+    res = run_dream(cfg, days=days, apply=apply)
+    res["summary_markdown"] = format_dream_markdown(res)
+    return _dump_mcp(res, cfg.vault_path)
+
+
+@_brain_tool()
+def brain_capture_voice(
+    audio_path: str = "",
+    transcript: str = "",
+    title: str = "",
+    category: str = "",
+) -> str:
+    """Transcribe (if an audio file is provided) and save a voice memo as a structured note with key takeaways, action items, and linked contacts. Extracted action items are synced to open follow-ups automatically (do not add them again via brain_loops)."""
+    cfg = load_config()
+    try:
+        res = capture_voice_note(
+            cfg,
+            audio_path=audio_path or None,
+            transcript=transcript,
+            title=title,
+            category=category,
+        )
+        return _dump_mcp(res, cfg.vault_path)
+    except Exception as exc:
+        return _dump_mcp({"error": str(exc)}, cfg.vault_path)
+
+
+mcp = create_mcp_server()
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

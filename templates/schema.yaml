@@ -1,0 +1,107 @@
+name: minimal-starter
+version: "1.0"
+description: Streamlined 8-type personal & agentic knowledge schema
+
+types:
+  person:
+    folder: people/
+    aliases: [contact, profile]
+    enrichable: true
+    search_boost: 1.25
+    description: Contacts, collaborators, founders, and leads
+    frontmatter_links:
+      company: works_at
+      project: works_on
+
+  company:
+    folder: companies/
+    aliases: [org, organization]
+    enrichable: true
+    search_boost: 1.25
+    description: Organizations, startups, clients, and partners
+    frontmatter_links:
+      founders: founded_by
+
+  project:
+    folder: projects/
+    aliases: [repo, initiative]
+    enrichable: false
+    search_boost: 1.2
+    description: Active builds, repositories, and deliverables
+    frontmatter_links:
+      owner: owned_by
+      company: belongs_to
+
+  meeting:
+    folder: meetings/
+    aliases: [call, sync]
+    enrichable: false
+    search_boost: 1.05
+    description: Calendar events, calls, and meeting notes
+    frontmatter_links:
+      attendees: attended_by
+      company: with_company
+      project: about_project
+
+  research:
+    folder: research/
+    aliases: [analysis, study, paper]
+    enrichable: false
+    search_boost: 1.2
+    description: Technical deep dives, market research, and benchmarks
+
+  idea:
+    folder: ideas/
+    aliases: [concept, draft]
+    enrichable: false
+    search_boost: 1.05
+    description: Product ideas, hypotheses, and creative drafts
+
+  media:
+    folder: media/
+    aliases: [image, screenshot, photo, diagram]
+    enrichable: false
+    search_boost: 1.1
+    description: Images, screenshots, diagrams, and multimodal assets
+
+  note:
+    folder: notes/
+    aliases: [memo, inbox, journal]
+    enrichable: false
+    search_boost: 1.0
+    description: General notes, inbox captures, and miscellaneous records
+
+relations:
+  works_at:
+    inverse: employs
+    description: Person works at or leads a company
+  works_on:
+    inverse: has_contributor
+    description: Person contributes to a project
+  founded_by:
+    inverse: founded
+    description: Company founded by person
+  owned_by:
+    inverse: owns
+    description: Project owned by person
+  belongs_to:
+    inverse: contains
+    description: Entity belongs to a company or project
+  attended_by:
+    inverse: attended
+    description: Meeting attended by person
+  with_company:
+    inverse: had_meeting
+    description: Meeting held with company
+  about_project:
+    inverse: discussed_in
+    description: Meeting or note about project
+  mentions:
+    inverse: mentioned_in
+    description: Page links to or mentions another entity
+  related_to:
+    inverse: related_to
+    description: General semantic relationship
+  authored_by:
+    inverse: authored
+    description: Content authored by person
