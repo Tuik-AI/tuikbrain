@@ -18,6 +18,7 @@ from tuikbrain.connectors.composio_ingest import (
     list_all_composio_accounts,
     list_composio_accounts,
     remove_composio_account,
+    rename_composio_account,
     start_composio_connect,
     wait_for_composio_connection,
 )
@@ -998,6 +999,40 @@ def build_parser() -> argparse.ArgumentParser:
     sp_dc.add_argument("provider", help="App slug (e.g. gmail, googlecalendar, outlook)")
     sp_dc.add_argument("--account-id", required=True, help="Account ID from `tuikbrain connections`")
     sp_dc.set_defaults(func=_cmd_disconnect)
+
+    def _cmd_rename_account(rargs: argparse.Namespace) -> int:
+        from tuikbrain.connectors.composio_ingest import _normalize_toolkit
+
+        slug = _normalize_toolkit(rargs.provider)
+        aid = str(rargs.account_id or "").strip()
+        if not aid and rargs.target:
+            needle = rargs.target.strip().lower()
+            accs = list_all_composio_accounts().get(slug) or []
+            for field in ("id", "email", "alias", "account_name"):
+                matched = [a for a in accs if str(a.get(field) or "").strip().lower() == needle]
+                if len(matched) == 1:
+                    aid = str(matched[0].get("id") or "")
+                    break
+        if not aid:
+            accs = list_all_composio_accounts().get(slug) or []
+            if len(accs) == 1:
+                aid = str(accs[0].get("id") or "")
+            else:
+                raise SystemExit(
+                    json.dumps(
+                        {"error": f"Could not uniquely identify {slug} account; pass --account-id."},
+                        ensure_ascii=False,
+                    )
+                )
+        _print_json(rename_composio_account(slug, aid, rargs.alias))
+        return 0
+
+    sp_rn = sub.add_parser("rename-account", help="Edit the label (alias) on an existing connected account")
+    sp_rn.add_argument("provider", help="App slug (e.g. gmail, googlecalendar, outlook)")
+    sp_rn.add_argument("--account-id", default="", help="Account ID from `tuikbrain connections`")
+    sp_rn.add_argument("--target", default="", help="Account email, display name, or current label")
+    sp_rn.add_argument("--alias", required=True, help="New label to set on the account")
+    sp_rn.set_defaults(func=_cmd_rename_account)
 
     sp = sub.add_parser("connections", help="List connector status")
     sp.set_defaults(func=cmd_connections)

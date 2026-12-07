@@ -187,7 +187,7 @@ def resolve_provider_and_alias(cfg: BrainConfig, raw_input: str) -> dict[str, st
     if isinstance(decision, dict):
         prov = str(decision.get("provider") or "").strip().lower()
         prov = _EXACT_PROVIDER_MAP.get(re.sub(r"[^a-z0-9]", "", prov), prov)
-        alias = re.sub(r"[^a-zA-Z0-9._-]", "", str(decision.get("alias") or "").strip())[:32]
+        alias = re.sub(r"[^a-zA-Z0-9._ -]", "", " ".join(str(decision.get("alias") or "").split()))[:48].strip()
         if prov in SUPPORTED_PROVIDERS:
             return {"provider": prov, "alias": alias}
 

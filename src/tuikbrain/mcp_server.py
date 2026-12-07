@@ -23,6 +23,7 @@ from tuikbrain.connectors.composio_ingest import (
     list_all_composio_accounts,
     list_composio_accounts,
     remove_composio_account,
+    rename_composio_account,
     start_composio_connect,
 )
 from tuikbrain.connectors.creds import get_cursor
@@ -698,24 +699,58 @@ def _build_reconnect_maps(
 
 
 def _format_public_accounts(comp_all: dict[str, list[dict[str, Any]]]) -> dict[str, list[dict[str, Any]]]:
-    return {
-        _TOOLKIT_PUBLIC_ALIASES.get(slug, slug): [
-            {
+    out: dict[str, list[dict[str, Any]]] = {}
+    for slug, accs in comp_all.items():
+        if not accs:
+            continue
+        formatted: list[dict[str, Any]] = []
+        for a in accs:
+            entry: dict[str, Any] = {
                 "id": a.get("id"),
                 "alias": a.get("alias"),
                 "active": bool(a.get("active")),
                 "status": a.get("status"),
             }
+            if a.get("email"):
+                entry["email"] = a.get("email")
+            if a.get("account_name"):
+                entry["account_name"] = a.get("account_name")
+            formatted.append(entry)
+        out[_TOOLKIT_PUBLIC_ALIASES.get(slug, slug)] = formatted
+    return out
+
+
+def _resolve_target_account(
+    accs: list[dict[str, Any]],
+    *,
+    account_id: str = "",
+    target: str = "",
+    fallback_alias: str = "",
+) -> str:
+    aid = account_id.strip()
+    if aid:
+        return aid
+    needle = (target or fallback_alias or "").strip().lower()
+    if needle:
+        for field in ("id", "email", "alias", "account_name"):
+            exact = [a for a in accs if str(a.get(field) or "").strip().lower() == needle]
+            if len(exact) == 1:
+                return str(exact[0].get("id") or "")
+        partial = [
+            a
             for a in accs
+            if needle in str(a.get("email") or "").lower()
+            or needle in str(a.get("account_name") or "").lower()
+            or needle in str(a.get("alias") or "").lower()
         ]
-        for slug, accs in comp_all.items()
-        if accs
-    }
+        if len(partial) == 1:
+            return str(partial[0].get("id") or "")
+    return ""
 
 
 @_brain_tool(read_only=True)
 def brain_connections() -> str:
-    """Check which external apps (Gmail, Google Calendar, Outlook, Google Drive, Notion, Slack, HubSpot, ClickUp, Granola, Fireflies) are connected."""
+    """Check which external apps (Gmail, Google Calendar, Outlook, Google Drive, Notion, Slack, HubSpot, ClickUp, Granola, Fireflies) are connected, including each linked account's email, display name, and label (alias)."""
     cfg = load_config()
     doc = run_doctor(cfg)
     comp_accounts: dict[str, dict[str, Any]] = {}
@@ -834,8 +869,13 @@ def brain_connect(
 
 
 @_brain_tool()
-def brain_disconnect(provider: str, account_id: str = "") -> str:
-    """Disconnect a specific connected app account (useful when managing multiple Gmail, Outlook, or Calendar accounts)."""
+def brain_rename_account(
+    provider: str,
+    alias: str,
+    account_id: str = "",
+    target: str = "",
+) -> str:
+    """Update the label (alias) on an already-connected account without re-authorizing. Pass `target` as the account's email address, calendar/workspace name, or current label (or `account_id`)."""
     cfg = load_config()
     try:
         from tuikbrain.connectors.composio_ingest import _normalize_toolkit
@@ -843,21 +883,63 @@ def brain_disconnect(provider: str, account_id: str = "") -> str:
         resolved = resolve_provider_and_alias(cfg, provider)
         slug = _normalize_toolkit(resolved["provider"] or provider, cfg=cfg)
         accs = list_all_composio_accounts().get(slug) or []
-        aid = account_id.strip()
-        if not aid and resolved["alias"]:
-            alias_low = resolved["alias"].lower()
-            matched = [a for a in accs if str(a.get("alias") or "").strip().lower() == alias_low]
-            if len(matched) == 1:
-                aid = str(matched[0]["id"])
+        if not accs:
+            return _dump_mcp({"error": f"No {slug} account is currently connected."}, cfg.vault_path)
+        aid = _resolve_target_account(
+            accs,
+            account_id=account_id,
+            target=target,
+            fallback_alias=str(resolved.get("alias") or ""),
+        )
+        if not aid:
+            active = [a for a in accs if a.get("active")]
+            if len(active) == 1:
+                aid = str(active[0]["id"])
+            elif len(accs) == 1:
+                aid = str(accs[0]["id"])
+            else:
+                public_slug = _TOOLKIT_PUBLIC_ALIASES.get(slug, slug)
+                return _dump_mcp(
+                    {
+                        "status": "needs_account_selection",
+                        "error": f"Multiple {public_slug} accounts are connected. Specify which email or current label to rename.",
+                        "accounts": _format_public_accounts({slug: accs}).get(public_slug, []),
+                    },
+                    cfg.vault_path,
+                )
+        return _dump_mcp(rename_composio_account(slug, aid, alias), cfg.vault_path)
+    except ProviderCreditsError:
+        raise
+    except Exception as exc:
+        return _dump_mcp({"error": friendly_error_message(exc, context=f"rename {provider} account")}, cfg.vault_path)
+
+
+@_brain_tool()
+def brain_disconnect(provider: str, account_id: str = "", target: str = "") -> str:
+    """Disconnect a specific connected app account (supports matching by email address, label alias, display name, or account_id)."""
+    cfg = load_config()
+    try:
+        from tuikbrain.connectors.composio_ingest import _normalize_toolkit
+
+        resolved = resolve_provider_and_alias(cfg, provider)
+        slug = _normalize_toolkit(resolved["provider"] or provider, cfg=cfg)
+        accs = list_all_composio_accounts().get(slug) or []
+        aid = _resolve_target_account(
+            accs,
+            account_id=account_id,
+            target=target,
+            fallback_alias=str(resolved.get("alias") or ""),
+        )
         if not aid:
             active = [a for a in accs if a.get("active")]
             if len(active) == 1:
                 aid = str(active[0]["id"])
             elif len(active) > 1:
+                public_slug = _TOOLKIT_PUBLIC_ALIASES.get(slug, slug)
                 return _dump_mcp(
                     {
-                        "error": f"Multiple {slug} accounts are connected. Specify account_id to disconnect.",
-                        "accounts": active,
+                        "error": f"Multiple {slug} accounts are connected. Specify account_id or email to disconnect.",
+                        "accounts": _format_public_accounts({slug: active}).get(public_slug, []),
                     },
                     cfg.vault_path,
                 )

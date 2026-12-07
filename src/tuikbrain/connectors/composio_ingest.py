@@ -453,6 +453,95 @@ def start_composio_connect(
     }
 
 
+def _clean_display_text(val: Any, *, max_len: int = 120) -> str | None:
+    if not isinstance(val, str):
+        return None
+    s = " ".join(val.split()).strip()
+    return s[:max_len] if s else None
+
+
+def _looks_like_email(val: Any) -> str | None:
+    s = _clean_display_text(val, max_len=160)
+    if s and "@" in s and " " not in s and "." in s.split("@", 1)[1]:
+        return s.lower()
+    return None
+
+
+def _extract_composio_account_identity(slug: str, raw: dict[str, Any]) -> tuple[str | None, str | None]:
+    """Safely extract non-secret (email, display/workspace name) from a Composio account record."""
+    if not isinstance(raw, dict):
+        return None, None
+    ui = raw.get("user_info")
+    candidates: list[dict[str, Any]] = []
+    if isinstance(ui, dict):
+        candidates.append(ui)
+        if isinstance(ui.get("user"), dict):
+            candidates.append(ui["user"])
+        if isinstance(ui.get("owner"), dict):
+            candidates.append(ui["owner"])
+        if isinstance(ui.get("profile"), dict):
+            candidates.append(ui["profile"])
+    for block_key in ("data", "metadata", "meta"):
+        block = raw.get(block_key)
+        if isinstance(block, dict):
+            candidates.append(block)
+    state = raw.get("state")
+    if isinstance(state, dict) and isinstance(state.get("val"), dict):
+        candidates.append(state["val"])
+
+    email: str | None = None
+    for src in candidates:
+        for k in ("email", "user_email", "owner_email", "emailAddress", "mail", "userPrincipalName", "summary"):
+            email = _looks_like_email(src.get(k))
+            if email:
+                break
+        if email:
+            break
+
+    # Google Calendar user_info often contains events whose organizer/creator has `self: true`
+    if not email and isinstance(ui, dict) and isinstance(ui.get("items"), list):
+        for ev in ui.get("items") or []:
+            if not isinstance(ev, dict):
+                continue
+            for role_key in ("organizer", "creator"):
+                party = ev.get(role_key)
+                if isinstance(party, dict) and party.get("self") is True:
+                    email = _looks_like_email(party.get("email"))
+                    if email:
+                        break
+            if email:
+                break
+
+    account_name: str | None = None
+    name_keys = (
+        ("workspace_name", "team_name", "team", "displayName", "display_name", "summary", "name")
+        if slug not in {"gmail", "outlook"}
+        else ("displayName", "display_name", "name", "workspace_name", "team_name")
+    )
+    for src in candidates:
+        for k in name_keys:
+            cand = _clean_display_text(src.get(k))
+            if not cand:
+                continue
+            if email and cand.lower() == email.lower():
+                continue
+            if slug == "notion" and cand.lower() == "composio":
+                continue
+            account_name = cand
+            break
+        if account_name:
+            break
+
+    return email, account_name
+
+
+def _normalize_account_alias(alias: str) -> str:
+    clean = " ".join((alias or "").split()).strip()
+    if len(clean) > 48:
+        clean = clean[:48].strip()
+    return clean
+
+
 def list_all_composio_accounts() -> dict[str, list[dict[str, Any]]]:
     """Return all connected accounts grouped by whitelisted toolkit slug (supports multiple accounts per app)."""
     api_key = get_composio_api_key()
@@ -477,11 +566,14 @@ def list_all_composio_accounts() -> dict[str, list[dict[str, Any]]]:
                     if not isinstance(acc, dict):
                         continue
                     status = str(acc.get("status") or "").upper()
+                    email, account_name = _extract_composio_account_identity(slug_l, acc)
                     grouped.setdefault(slug_l, []).append(
                         {
                             "id": str(acc.get("id") or ""),
                             "toolkit": slug_l,
                             "alias": str(acc.get("alias") or "").strip() or None,
+                            "email": email,
+                            "account_name": account_name,
                             "status": status,
                             "active": status == "ACTIVE",
                             "status_reason": None,
@@ -518,11 +610,14 @@ def list_all_composio_accounts() -> dict[str, list[dict[str, Any]]]:
         if slug not in MANAGED_TOOLKITS:
             continue
         status = str(item.get("status") or "").upper()
+        email, account_name = _extract_composio_account_identity(slug, item)
         grouped.setdefault(slug, []).append(
             {
                 "id": str(item.get("id") or ""),
                 "toolkit": slug,
                 "alias": str(item.get("alias") or item.get("name") or "").strip() or None,
+                "email": email,
+                "account_name": account_name,
                 "status": status,
                 "active": status == "ACTIVE" and not item.get("is_disabled"),
                 "status_reason": item.get("status_reason"),
@@ -557,6 +652,75 @@ def get_active_composio_accounts(toolkit_slug: str) -> list[dict[str, Any]]:
 def get_active_composio_account(toolkit_slug: str) -> dict[str, Any] | None:
     accs = get_active_composio_accounts(toolkit_slug)
     return accs[0] if accs else None
+
+
+def rename_composio_account(toolkit_name: str, account_id: str, alias: str) -> dict[str, Any]:
+    """Update the human-friendly label (alias) on an existing Composio connected account."""
+    api_key = get_composio_api_key()
+    if not api_key:
+        raise RuntimeError("Composio is not configured.")
+    slug = _normalize_toolkit(toolkit_name)
+    acc_id = account_id.strip()
+    if not acc_id:
+        raise ValueError("account_id is required.")
+    clean_alias = _normalize_account_alias(alias)
+    if not clean_alias:
+        raise ValueError("New label (alias) cannot be empty.")
+
+    existing = next(
+        (a for a in (list_all_composio_accounts().get(slug) or []) if str(a.get("id") or "") == acc_id),
+        None,
+    )
+    email = existing.get("email") if existing else None
+    account_name = existing.get("account_name") if existing else None
+
+    with httpx.Client(timeout=20.0) as client:
+        if is_consumer_key(api_key):
+            resp = _mcp_call(
+                client,
+                api_key,
+                "COMPOSIO_MANAGE_CONNECTIONS",
+                {
+                    "toolkits": [
+                        {
+                            "name": slug,
+                            "action": "rename",
+                            "account_id": acc_id,
+                            "alias": clean_alias,
+                        }
+                    ]
+                },
+            )
+            if resp.get("successful") is False:
+                raise RuntimeError(str(resp.get("error") or "Failed to rename account label."))
+            tk_res = ((resp.get("data") or {}).get("results") or {}).get(slug) or {}
+            if isinstance(tk_res, dict) and tk_res.get("error"):
+                raise RuntimeError(str(tk_res.get("error")))
+            return {
+                "status": "renamed",
+                "provider": slug,
+                "label": MANAGED_TOOLKITS[slug]["label"],
+                "account_id": acc_id,
+                "alias": clean_alias,
+                "email": email,
+                "account_name": account_name,
+            }
+
+        r = client.patch(
+            f"{COMPOSIO_API_BASE}/connected_accounts/{acc_id}",
+            headers=_platform_headers(api_key),
+            json={"alias": clean_alias},
+        )
+        _raise_for_composio(r)
+    return {
+        "status": "renamed",
+        "provider": slug,
+        "label": MANAGED_TOOLKITS[slug]["label"],
+        "account_id": acc_id,
+        "alias": clean_alias,
+        "email": email,
+        "account_name": account_name,
+    }
 
 
 def remove_composio_account(toolkit_name: str, account_id: str) -> dict[str, Any]:
@@ -2546,9 +2710,21 @@ def wait_for_composio_connection(
             except Exception:
                 sync_note = ""
 
+            account_desc = ""
+            try:
+                all_accs = list_all_composio_accounts().get(slug) or []
+                matched = next((a for a in all_accs if str(a.get("id") or "") == matched_id), None)
+                if matched:
+                    parts = [p for p in (matched.get("email"), matched.get("account_name")) if p]
+                    if parts:
+                        label_suffix = f" (label: {matched['alias']})" if matched.get("alias") else ""
+                        account_desc = f"\nAccount: {' — '.join(parts)}{label_suffix}"
+            except Exception:
+                account_desc = ""
+
             _notify_telegram(
                 f"✅ *{label} is connected!*\n\n"
-                f"Your account is linked and ready.{sync_note}"
+                f"Your account is linked and ready.{account_desc}{sync_note}"
             )
             return {"status": "connected", "provider": slug, "account_id": matched_id, "written": saved}
 

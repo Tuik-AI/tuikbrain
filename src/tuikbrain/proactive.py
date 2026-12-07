@@ -486,7 +486,10 @@ def _check_composio_health(ingest_status: dict[str, Any], *, cfg: BrainConfig | 
                     continue
                 ok = bool(acc.get("active"))
                 alias = str(acc.get("alias") or "").strip()
-                disp = f"{meta['label']} ({alias})" if alias else meta["label"]
+                email = str(acc.get("email") or "").strip()
+                account_name = str(acc.get("account_name") or "").strip()
+                ident_parts = [p for p in (alias, email or account_name) if p]
+                disp = f"{meta['label']} ({' · '.join(ident_parts)})" if ident_parts else meta["label"]
                 reason = "" if ok else "sign-in expired"
                 transient = False
                 if ok and tk_err:
@@ -498,6 +501,8 @@ def _check_composio_health(ingest_status: dict[str, Any], *, cfg: BrainConfig | 
                     "provider": disp,
                     "toolkit": slug,
                     "alias": alias,
+                    "email": email,
+                    "account_name": account_name,
                     "configured": True,
                     "ok": ok,
                     "reason": reason,
