@@ -136,6 +136,26 @@ CREATE TABLE IF NOT EXISTS timeline_facts (
     UNIQUE(entity_slug, fact_date, summary)
 );
 
+CREATE TABLE IF NOT EXISTS suppressed_items (
+    id SERIAL PRIMARY KEY,
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    page_slug TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT 'archived',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE(kind, value)
+);
+
+CREATE TABLE IF NOT EXISTS ingested_items (
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    page_slug TEXT NOT NULL DEFAULT '',
+    remote_updated_at TEXT NOT NULL DEFAULT '',
+    content_fingerprint TEXT NOT NULL DEFAULT '',
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (source, external_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_pages_type ON pages(page_type) WHERE deleted_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_pages_tsv ON pages USING gin(search_tsv);
 CREATE INDEX IF NOT EXISTS idx_pages_title_trgm ON pages USING gin(title gin_trgm_ops);
@@ -151,6 +171,7 @@ CREATE INDEX IF NOT EXISTS idx_page_versions_slug ON page_versions(page_slug, id
 CREATE INDEX IF NOT EXISTS idx_open_loops_status ON open_loops(status, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_raw_records_slug ON raw_records(entity_slug, fetched_at DESC);
 CREATE INDEX IF NOT EXISTS idx_timeline_facts_entity ON timeline_facts(entity_slug, fact_date DESC);
+CREATE INDEX IF NOT EXISTS idx_suppressed_items_page_slug ON suppressed_items(page_slug);
 """
 
 TIMELINE_TABLE_SQL = """
@@ -168,11 +189,41 @@ CREATE TABLE IF NOT EXISTS timeline_facts (
 CREATE INDEX IF NOT EXISTS idx_timeline_facts_entity ON timeline_facts(entity_slug, fact_date DESC);
 """
 
+INGEST_STATE_TABLES_SQL = """
+CREATE TABLE IF NOT EXISTS suppressed_items (
+    id SERIAL PRIMARY KEY,
+    kind TEXT NOT NULL,
+    value TEXT NOT NULL,
+    page_slug TEXT NOT NULL DEFAULT '',
+    reason TEXT NOT NULL DEFAULT 'archived',
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    UNIQUE(kind, value)
+);
+CREATE INDEX IF NOT EXISTS idx_suppressed_items_page_slug ON suppressed_items(page_slug);
+
+CREATE TABLE IF NOT EXISTS ingested_items (
+    source TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    page_slug TEXT NOT NULL DEFAULT '',
+    remote_updated_at TEXT NOT NULL DEFAULT '',
+    content_fingerprint TEXT NOT NULL DEFAULT '',
+    last_seen_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (source, external_id)
+);
+"""
+
 
 def ensure_timeline_table(conn: psycopg.Connection[Any]) -> None:
     """Create timeline_facts lazily on pre-existing vaults."""
     with conn.cursor() as cur:
         cur.execute(TIMELINE_TABLE_SQL)
+    conn.commit()
+
+
+def ensure_ingest_state_tables(conn: psycopg.Connection[Any]) -> None:
+    """Create suppressed_items and ingested_items lazily on pre-existing vaults."""
+    with conn.cursor() as cur:
+        cur.execute(INGEST_STATE_TABLES_SQL)
     conn.commit()
 
 _POOL_LOCK = threading.Lock()

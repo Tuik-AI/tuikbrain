@@ -19,9 +19,14 @@ from tuikbrain.config import BrainConfig, load_env
 from tuikbrain.connectors.creds import (
     ensure_attendee_person_stubs,
     get_cursor,
+    ingest_session,
+    is_suppressed_item,
     load_cred,
+    mark_ingested,
     save_cred,
     set_cursor,
+    should_skip_ingested,
+    stable_content_fingerprint,
     write_vault_note,
 )
 from tuikbrain.connectors.mcp_oauth import capture_local_oauth_callback
@@ -246,6 +251,8 @@ def _ingest_gmail(cfg: BrainConfig, headers: dict[str, str]) -> int:
         msgs = r.json().get("messages") or []
         for m in msgs:
             mid = m["id"]
+            if should_skip_ingested(cfg, source="gmail", external_id=mid):
+                continue
             detail = client.get(
                 f"https://gmail.googleapis.com/gmail/v1/users/me/messages/{mid}",
                 params={"format": "full"},
@@ -270,8 +277,10 @@ def _ingest_gmail(cfg: BrainConfig, headers: dict[str, str]) -> int:
                 "external_id": mid,
             }
             body = f"# {subject}\n\n- **From:** {sender}\n- **Date:** {date_str}\n\n{body_text}\n"
-            write_vault_note(cfg.vault_path, "notes/gmail", stem, fm, body)
-            written += 1
+            written_path = write_vault_note(cfg.vault_path, "notes/gmail", stem, fm, body, cfg=cfg)
+            mark_ingested(cfg, source="gmail", external_id=mid, page_slug=f"notes/gmail/{stem}")
+            if written_path is not None:
+                written += 1
     set_cursor(cfg, "native:gmail", {"query": q, "count": written})
     return written
 
@@ -326,6 +335,7 @@ def parse_google_calendar_events(items: list[dict[str, Any]]) -> list[dict[str, 
                 "attendees": att_objs,
                 "description": str(ev.get("description") or "").strip(),
                 "location": str(ev.get("location") or ev.get("hangoutLink") or "").strip(),
+                "updated": str(ev.get("updated") or "").strip(),
             }
         )
     return out
@@ -384,6 +394,22 @@ def _ingest_calendar(cfg: BrainConfig, headers: dict[str, str]) -> int:
             attendee_emails = [a["email"] for a in att_objs if a.get("email")]
             desc = str(ev.get("description") or "").strip()
             stem = slugify(f"{str(start)[:10]}-{summary[:48]}-{ev_id[:8]}")
+            ev_ext = f"{ev_id}|{start}" if start else ev_id
+            ev_fp = stable_content_fingerprint([summary, start, attendee_emails, desc, ev.get("updated") or ""])
+            if should_skip_ingested(
+                cfg,
+                source="googlecalendar",
+                external_id=ev_ext,
+                content_fingerprint=ev_fp,
+                expected_rel_path=f"meetings/{stem}.md",
+            ) or is_suppressed_item(
+                cfg.vault_path,
+                rel_slug=f"meetings/{stem}",
+                source="googlecalendar",
+                external_id=ev_id,
+                cfg=cfg,
+            ):
+                continue
             fm = {
                 "type": "meeting",
                 "title": summary,
@@ -399,19 +425,34 @@ def _ingest_calendar(cfg: BrainConfig, headers: dict[str, str]) -> int:
                 f"- **Attendees:** {', '.join(str(a) for a in attendees)}\n\n"
                 f"{desc}\n"
             )
-            write_vault_note(cfg.vault_path, "meetings", stem, fm, body)
-            ensure_attendee_person_stubs(
-                cfg.vault_path,
-                att_objs,
+            written_path = write_vault_note(cfg.vault_path, "meetings", stem, fm, body, cfg=cfg)
+            mark_ingested(
+                cfg,
                 source="googlecalendar",
-                self_emails=self_emails,
+                external_id=ev_ext,
+                page_slug=f"meetings/{stem}",
+                content_fingerprint=ev_fp,
             )
-            written += 1
+            if written_path is not None:
+                ensure_attendee_person_stubs(
+                    cfg.vault_path,
+                    att_objs,
+                    source="googlecalendar",
+                    self_emails=self_emails,
+                    cfg=cfg,
+                )
+                written += 1
     set_cursor(cfg, "native:googlecalendar", {"since": since, "count": written})
     return written
 
 
-def _save_google_person_list(vault_path: Path, people_list: list[dict[str, Any]], source_tag: str) -> int:
+def _save_google_person_list(
+    vault_path: Path,
+    people_list: list[dict[str, Any]],
+    source_tag: str,
+    *,
+    cfg: BrainConfig | None = None,
+) -> int:
     written = 0
     for person in people_list:
         names = person.get("names") or []
@@ -451,8 +492,9 @@ def _save_google_person_list(vault_path: Path, people_list: list[dict[str, Any]]
             lines.append(f"- **Email:** {', '.join(emails)}")
         if phones:
             lines.append(f"- **Phone:** {', '.join(phones)}")
-        write_vault_note(vault_path, "people", stem, fm, "\n".join(lines) + "\n")
-        written += 1
+        written_path = write_vault_note(vault_path, "people", stem, fm, "\n".join(lines) + "\n", cfg=cfg)
+        if written_path is not None:
+            written += 1
     return written
 
 
@@ -479,6 +521,7 @@ def _ingest_contacts(cfg: BrainConfig, headers: dict[str, str]) -> int:
             cfg.vault_path,
             data.get("connections") or [],
             "googlecontacts",
+            cfg=cfg,
         )
 
         # Also pull Google "Other Contacts" (auto-captured Gmail/Calendar contacts) when permitted
@@ -491,6 +534,7 @@ def _ingest_contacts(cfg: BrainConfig, headers: dict[str, str]) -> int:
                 cfg.vault_path,
                 other_resp.json().get("otherContacts") or [],
                 "googlecontacts_other",
+                cfg=cfg,
             )
 
     set_cursor(cfg, "native:googlecontacts", {"syncToken": next_sync_token, "count": written})
@@ -503,13 +547,14 @@ def ingest_google(cfg: BrainConfig) -> dict[str, Any]:
         return {"status": "skipped", "reason": "Google not connected", "written": {}}
     headers = {"Authorization": f"Bearer {token}"}
     out: dict[str, Any] = {"status": "ok", "written": {}, "errors": []}
-    for name, fn in (
-        ("gmail", _ingest_gmail),
-        ("googlecalendar", _ingest_calendar),
-        ("googlecontacts", _ingest_contacts),
-    ):
-        try:
-            out["written"][name] = fn(cfg, headers)
-        except Exception as exc:
-            out["errors"].append(f"{name}: {exc}")
+    with ingest_session(cfg):
+        for name, fn in (
+            ("gmail", _ingest_gmail),
+            ("googlecalendar", _ingest_calendar),
+            ("googlecontacts", _ingest_contacts),
+        ):
+            try:
+                out["written"][name] = fn(cfg, headers)
+            except Exception as exc:
+                out["errors"].append(f"{name}: {exc}")
     return out

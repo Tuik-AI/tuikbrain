@@ -14,9 +14,13 @@ from tuikbrain.config import BrainConfig
 from tuikbrain.connectors.creds import (
     ensure_attendee_person_stubs,
     get_cursor,
+    ingest_session,
     load_cred,
+    mark_ingested,
     save_cred,
     set_cursor,
+    should_skip_ingested,
+    stable_content_fingerprint,
     write_vault_note,
 )
 from tuikbrain.connectors.mcp_oauth import (
@@ -163,6 +167,15 @@ def _write_fireflies_transcripts(cfg: BrainConfig, transcripts: list[dict[str, A
             overview = str(summary.get("overview") or summary.get("short_summary") or "").strip()
             actions = summary.get("action_items") or ""
         stem = slugify(f"{date_str[:10]}-{title[:48]}-{tid[:8] or written}")
+        fp = stable_content_fingerprint([title, date_str, participants, overview, actions])
+        if tid and should_skip_ingested(
+            cfg,
+            source="fireflies",
+            external_id=tid,
+            content_fingerprint=fp,
+            expected_rel_path=f"meetings/{stem}.md",
+        ):
+            continue
         fm = {
             "type": "meeting",
             "title": title,
@@ -181,58 +194,68 @@ def _write_fireflies_transcripts(cfg: BrainConfig, transcripts: list[dict[str, A
             parts.extend(["", "## Summary", overview])
         if actions:
             parts.extend(["", "## Action Items", str(actions).strip()])
-        write_vault_note(cfg.vault_path, "meetings", stem, fm, "\n".join(parts) + "\n")
-        att_objs = [
-            {"name": str(p) if "@" not in str(p) else "", "email": str(p) if "@" in str(p) else ""}
-            for p in participants
-            if p
-        ]
-        ensure_attendee_person_stubs(cfg.vault_path, att_objs, source="fireflies")
-        written += 1
+        written_path = write_vault_note(cfg.vault_path, "meetings", stem, fm, "\n".join(parts) + "\n", cfg=cfg)
+        if tid:
+            mark_ingested(
+                cfg,
+                source="fireflies",
+                external_id=tid,
+                page_slug=f"meetings/{stem}",
+                content_fingerprint=fp,
+            )
+        if written_path is not None:
+            att_objs = [
+                {"name": str(p) if "@" not in str(p) else "", "email": str(p) if "@" in str(p) else ""}
+                for p in participants
+                if p
+            ]
+            ensure_attendee_person_stubs(cfg.vault_path, att_objs, source="fireflies", cfg=cfg)
+            written += 1
     return written
 
 
 def ingest_fireflies(cfg: BrainConfig, *, limit: int = 20) -> dict[str, Any]:
-    if has_fireflies_oauth():
-        transcripts = asyncio.run(_pull_fireflies_mcp_transcripts(limit=limit))
-        written = _write_fireflies_transcripts(cfg, transcripts)
-        set_cursor(cfg, "native:fireflies", {"count": written, "mode": "oauth_mcp"})
-        return {"status": "ok", "mode": "oauth_mcp", "written": written}
+    with ingest_session(cfg):
+        if has_fireflies_oauth():
+            transcripts = asyncio.run(_pull_fireflies_mcp_transcripts(limit=limit))
+            written = _write_fireflies_transcripts(cfg, transcripts)
+            set_cursor(cfg, "native:fireflies", {"count": written, "mode": "oauth_mcp"})
+            return {"status": "ok", "mode": "oauth_mcp", "written": written}
 
-    key = _get_fireflies_key()
-    if not key:
-        return {"status": "skipped", "reason": "Fireflies not connected", "written": 0}
+        key = _get_fireflies_key()
+        if not key:
+            return {"status": "skipped", "reason": "Fireflies not connected", "written": 0}
 
-    _, last_sync = get_cursor(cfg, "native:fireflies")
-    since = last_sync or (datetime.now(UTC) - timedelta(days=30))
-    query = """
-    query($fromDate: DateTime, $limit: Int) {
-      transcripts(fromDate: $fromDate, limit: $limit) {
-        id
-        title
-        dateString
-        duration
-        participants
-        summary {
-          overview
-          action_items
-          keywords
+        _, last_sync = get_cursor(cfg, "native:fireflies")
+        since = last_sync or (datetime.now(UTC) - timedelta(days=30))
+        query = """
+        query($fromDate: DateTime, $limit: Int) {
+          transcripts(fromDate: $fromDate, limit: $limit) {
+            id
+            title
+            dateString
+            duration
+            participants
+            summary {
+              overview
+              action_items
+              keywords
+            }
+          }
         }
-      }
-    }
-    """
-    with httpx.Client(timeout=30.0) as client:
-        r = client.post(
-            FIREFLIES_GRAPHQL,
-            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-            json={"query": query, "variables": {"fromDate": since.isoformat(), "limit": limit}},
-        )
-        r.raise_for_status()
-        payload = r.json()
-        if payload.get("errors"):
-            return {"status": "error", "error": str(payload["errors"]), "written": 0}
+        """
+        with httpx.Client(timeout=30.0) as client:
+            r = client.post(
+                FIREFLIES_GRAPHQL,
+                headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+                json={"query": query, "variables": {"fromDate": since.isoformat(), "limit": limit}},
+            )
+            r.raise_for_status()
+            payload = r.json()
+            if payload.get("errors"):
+                return {"status": "error", "error": str(payload["errors"]), "written": 0}
 
-    transcripts = (payload.get("data") or {}).get("transcripts") or []
-    written = _write_fireflies_transcripts(cfg, transcripts)
-    set_cursor(cfg, "native:fireflies", {"since": since.isoformat(), "count": written})
-    return {"status": "ok", "written": written}
+        transcripts = (payload.get("data") or {}).get("transcripts") or []
+        written = _write_fireflies_transcripts(cfg, transcripts)
+        set_cursor(cfg, "native:fireflies", {"since": since.isoformat(), "count": written})
+        return {"status": "ok", "written": written}

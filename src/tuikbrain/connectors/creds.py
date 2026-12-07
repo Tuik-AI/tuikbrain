@@ -1,18 +1,29 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
+from collections.abc import Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 from tuikbrain.config import APP_DIR, BrainConfig
-from tuikbrain.db import get_conn
-from tuikbrain.indexer import serialize_markdown, slugify
+from tuikbrain.db import ensure_ingest_state_tables, get_conn
+from tuikbrain.indexer import parse_markdown, serialize_markdown, slugify
 
 logger = logging.getLogger(__name__)
+
+_EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_EMAIL_LINE_RE = re.compile(r"(?im)^[ \t>*-]*(?:\*\*)?e-?mail(?:\*\*)?\s*[:=]\s*(.+)$")
+_ACTIVE_INGEST_STATE: ContextVar[_IngestSessionState | None] = ContextVar(
+    "_tuikbrain_active_ingest_state", default=None
+)
 
 CREDS_DIR = APP_DIR / "credentials"
 _SAFE_CRED_NAME_RE = re.compile(r"^[A-Za-z0-9._-]+$")
@@ -134,17 +145,523 @@ def redact_secrets_in_text(text: str) -> str:
     return out
 
 
+@dataclass
+class _IngestSessionState:
+    cfg: BrainConfig | None
+    vault_root: Path
+    suppressed_slugs: set[str] = field(default_factory=set)
+    suppressed_emails: set[str] = field(default_factory=set)
+    suppressed_ext_ids: set[str] = field(default_factory=set)
+    active_person_emails: set[str] = field(default_factory=set)
+    ingested: dict[tuple[str, str], tuple[str, str, str]] = field(default_factory=dict)
+    local_cache_dirty: bool = False
+
+
+def extract_person_emails(
+    frontmatter: dict[str, Any] | None,
+    content: str = "",
+    *,
+    page_type: str = "",
+    slug: str = "",
+) -> set[str]:
+    emails: set[str] = set()
+    fm = frontmatter or {}
+    for key in ("email", "emails"):
+        raw = fm.get(key)
+        if isinstance(raw, str):
+            for match in _EMAIL_RE.findall(raw):
+                emails.add(match.strip().lower())
+        elif isinstance(raw, (list, tuple, set)):
+            for item in raw:
+                if isinstance(item, str):
+                    for match in _EMAIL_RE.findall(item):
+                        emails.add(match.strip().lower())
+    is_person = (
+        str(page_type or fm.get("type") or "").strip().lower() == "person"
+        or slug.strip().lower().startswith("people/")
+    )
+    if is_person and not emails and content:
+        for line_match in _EMAIL_LINE_RE.finditer(content):
+            for match in _EMAIL_RE.findall(line_match.group(1)):
+                emails.add(match.strip().lower())
+    return emails
+
+
+def _suppressed_ext_keys(source: str, external_id: str) -> set[str]:
+    ext = str(external_id or "").strip().lower()
+    if not ext:
+        return set()
+    src = str(source or "").strip().lower()
+    keys = {ext}
+    if src:
+        keys.add(f"{src}:{ext}")
+        for sep in (":", "_"):
+            if sep in src:
+                keys.add(f"{src.split(sep, 1)[0]}:{ext}")
+    return keys
+
+
+def _collect_trash_suppressions(vault_root: Path) -> tuple[set[str], set[str], set[str]]:
+    slugs: set[str] = set()
+    emails: set[str] = set()
+    ext_ids: set[str] = set()
+    trash_dir = vault_root / ".trash"
+    if not trash_dir.exists():
+        return slugs, emails, ext_ids
+    for md_path in trash_dir.rglob("*.md"):
+        if not md_path.is_file():
+            continue
+        try:
+            rel = md_path.relative_to(trash_dir).as_posix()
+        except ValueError:
+            continue
+        rel_slug = (rel[:-3] if rel.lower().endswith(".md") else rel).lower()
+        slugs.add(rel_slug)
+        try:
+            fm, body = parse_markdown(md_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        src = str(fm.get("source") or "").strip().lower()
+        ext = str(fm.get("external_id") or fm.get("source_uid") or "").strip().lower()
+        if ext:
+            ext_ids.update(_suppressed_ext_keys(src, ext))
+        if rel_slug.startswith("people/") or str(fm.get("type") or "").strip().lower() == "person":
+            emails.update(extract_person_emails(fm, body, page_type="person", slug=rel_slug))
+    return slugs, emails, ext_ids
+
+
+def _collect_active_vault_emails(vault_root: Path) -> set[str]:
+    emails: set[str] = set()
+    people_dir = vault_root / "people"
+    if not people_dir.exists():
+        return emails
+    for md_path in people_dir.glob("*.md"):
+        if not md_path.is_file():
+            continue
+        try:
+            fm, body = parse_markdown(md_path.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        emails.update(extract_person_emails(fm, body, page_type="person", slug=f"people/{md_path.stem}"))
+    return emails
+
+
+def _local_state_path(vault_root: Path) -> Path:
+    return vault_root / ".tuikbrain-ingest-state.json"
+
+
+def _load_local_ingest_map(vault_root: Path) -> dict[tuple[str, str], tuple[str, str, str]]:
+    path = _local_state_path(vault_root)
+    if not path.exists():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+    out: dict[tuple[str, str], tuple[str, str, str]] = {}
+    for k, v in (raw.get("ingested") or {}).items():
+        if "|" in k and isinstance(v, dict):
+            src, ext = k.split("|", 1)
+            out[(src, ext)] = (
+                str(v.get("page_slug") or ""),
+                str(v.get("remote_updated_at") or ""),
+                str(v.get("content_fingerprint") or ""),
+            )
+    return out
+
+
+def _save_local_ingest_map(
+    vault_root: Path,
+    ingested: dict[tuple[str, str], tuple[str, str, str]],
+) -> None:
+    payload = {
+        "ingested": {
+            f"{src}|{ext}": {
+                "page_slug": slug,
+                "remote_updated_at": updated,
+                "content_fingerprint": fp,
+            }
+            for (src, ext), (slug, updated, fp) in ingested.items()
+        }
+    }
+    _local_state_path(vault_root).write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+
+def _resolve_db_cfg(vault_root: Path, cfg: BrainConfig | None = None) -> BrainConfig | None:
+    if cfg is not None:
+        return cfg if cfg.db_url else None
+    active = _ACTIVE_INGEST_STATE.get()
+    if active is not None and active.vault_root == vault_root:
+        return active.cfg if (active.cfg and active.cfg.db_url) else None
+    try:
+        from tuikbrain.config import load_config
+
+        loaded = load_config()
+        if loaded.db_url and loaded.vault_path.resolve() == vault_root:
+            return loaded
+    except Exception:
+        pass
+    return None
+
+
+def _load_db_state(
+    cfg: BrainConfig,
+) -> tuple[set[str], set[str], set[str], dict[tuple[str, str], tuple[str, str, str]]]:
+    slugs: set[str] = set()
+    emails: set[str] = set()
+    ext_ids: set[str] = set()
+    ingested: dict[tuple[str, str], tuple[str, str, str]] = {}
+    with get_conn(cfg) as conn:
+        ensure_ingest_state_tables(conn)
+        for row in conn.execute("SELECT kind, value FROM suppressed_items").fetchall():
+            kind = str(row["kind"] or "").strip().lower()
+            val = str(row["value"] or "").strip().lower()
+            if not val:
+                continue
+            if kind == "slug":
+                slugs.add(val)
+            elif kind == "email":
+                emails.add(val)
+            elif kind == "external_id":
+                ext_ids.add(val)
+        for row in conn.execute(
+            "SELECT slug, page_type, source_origin, frontmatter, content FROM pages WHERE deleted_at IS NOT NULL"
+        ).fetchall():
+            rslug = str(row["slug"] or "").strip().lower()
+            if rslug:
+                slugs.add(rslug)
+            fm = row.get("frontmatter") or {}
+            src = str(fm.get("source") or row.get("source_origin") or "").strip().lower()
+            ext = str(fm.get("external_id") or fm.get("source_uid") or "").strip().lower()
+            if ext:
+                ext_ids.update(_suppressed_ext_keys(src, ext))
+            if str(row.get("page_type") or "").lower() == "person" or rslug.startswith("people/"):
+                emails.update(
+                    extract_person_emails(
+                        fm,
+                        str(row.get("content") or ""),
+                        page_type="person",
+                        slug=rslug,
+                    )
+                )
+        for row in conn.execute(
+            "SELECT source, external_id, page_slug, remote_updated_at, content_fingerprint FROM ingested_items"
+        ).fetchall():
+            ingested[(str(row["source"]), str(row["external_id"]))] = (
+                str(row["page_slug"] or ""),
+                str(row["remote_updated_at"] or ""),
+                str(row["content_fingerprint"] or ""),
+            )
+    return slugs, emails, ext_ids, ingested
+
+
+def _build_session_state(vault_root: Path, cfg: BrainConfig | None) -> _IngestSessionState:
+    t_slugs, t_emails, t_exts = _collect_trash_suppressions(vault_root)
+    active_emails = _collect_active_vault_emails(vault_root)
+    db_cfg = _resolve_db_cfg(vault_root, cfg)
+    if db_cfg is not None:
+        d_slugs, d_emails, d_exts, ingested = _load_db_state(db_cfg)
+        t_slugs |= d_slugs
+        t_emails |= d_emails
+        t_exts |= d_exts
+    else:
+        ingested = _load_local_ingest_map(vault_root)
+    return _IngestSessionState(
+        cfg=db_cfg or cfg,
+        vault_root=vault_root,
+        suppressed_slugs=t_slugs,
+        suppressed_emails=t_emails,
+        suppressed_ext_ids=t_exts,
+        active_person_emails=active_emails,
+        ingested=ingested,
+    )
+
+
+@contextmanager
+def ingest_session(cfg: BrainConfig | None = None, *, vault_path: Path | None = None) -> Iterator[_IngestSessionState]:
+    """Share suppression tombstones and ingested-item state across an ingestion pass."""
+    target_vault = (cfg.vault_path if cfg is not None else vault_path)
+    if target_vault is None:
+        raise ValueError("ingest_session requires cfg or vault_path")
+    vault_root = target_vault.resolve()
+    existing = _ACTIVE_INGEST_STATE.get()
+    if existing is not None and existing.vault_root == vault_root:
+        yield existing
+        return
+    state = _build_session_state(vault_root, cfg)
+    token = _ACTIVE_INGEST_STATE.set(state)
+    try:
+        yield state
+    finally:
+        if state.local_cache_dirty and not (state.cfg and state.cfg.db_url):
+            try:
+                _save_local_ingest_map(vault_root, state.ingested)
+            except OSError:
+                pass
+        _ACTIVE_INGEST_STATE.reset(token)
+
+
+def _get_or_load_state(vault_root: Path, cfg: BrainConfig | None = None) -> _IngestSessionState:
+    active = _ACTIVE_INGEST_STATE.get()
+    if active is not None and active.vault_root == vault_root:
+        return active
+    return _build_session_state(vault_root, cfg)
+
+
+def is_suppressed_item(
+    vault_path: Path,
+    *,
+    rel_slug: str = "",
+    emails: set[str] | None = None,
+    source: str = "",
+    external_id: str = "",
+    cfg: BrainConfig | None = None,
+) -> bool:
+    vault_root = vault_path.resolve()
+    norm_slug = rel_slug.strip().lower()
+    if norm_slug.endswith(".md"):
+        norm_slug = norm_slug[:-3]
+    if norm_slug and (vault_root / ".trash" / f"{norm_slug}.md").exists():
+        return True
+    state = _get_or_load_state(vault_root, cfg)
+    if norm_slug and norm_slug in state.suppressed_slugs:
+        return True
+    if emails and any(em.strip().lower() in state.suppressed_emails for em in emails if em):
+        return True
+    if external_id:
+        for candidate in _suppressed_ext_keys(source, external_id):
+            if candidate in state.suppressed_ext_ids:
+                return True
+    return False
+
+
+def record_suppression(
+    cfg: BrainConfig,
+    *,
+    slug: str,
+    page_type: str = "",
+    frontmatter: dict[str, Any] | None = None,
+    content: str = "",
+    reason: str = "archived",
+) -> None:
+    norm_slug = slug.strip().lower()
+    if norm_slug.endswith(".md"):
+        norm_slug = norm_slug[:-3]
+    fm = frontmatter or {}
+    rows: list[tuple[str, str]] = []
+    if norm_slug:
+        rows.append(("slug", norm_slug))
+    src = str(fm.get("source") or "").strip().lower()
+    ext = str(fm.get("external_id") or fm.get("source_uid") or "").strip().lower()
+    if ext:
+        ext_val = f"{src}:{ext}" if src else ext
+        rows.append(("external_id", ext_val))
+    emails = extract_person_emails(fm, content, page_type=page_type, slug=norm_slug)
+    for em in emails:
+        rows.append(("email", em))
+
+    if cfg.db_url and rows:
+        with get_conn(cfg) as conn:
+            ensure_ingest_state_tables(conn)
+            for kind, val in rows:
+                conn.execute(
+                    """
+                    INSERT INTO suppressed_items (kind, value, page_slug, reason)
+                    VALUES (%s, %s, %s, %s)
+                    ON CONFLICT (kind, value) DO UPDATE SET
+                        page_slug = EXCLUDED.page_slug,
+                        reason = EXCLUDED.reason,
+                        created_at = NOW()
+                    """,
+                    (kind, val, norm_slug, reason),
+                )
+            conn.commit()
+
+    active = _ACTIVE_INGEST_STATE.get()
+    if active is not None and active.vault_root == cfg.vault_path.resolve():
+        if norm_slug:
+            active.suppressed_slugs.add(norm_slug)
+        if ext:
+            active.suppressed_ext_ids.update(_suppressed_ext_keys(src, ext))
+        active.suppressed_emails.update(emails)
+
+
+def clear_suppression(
+    cfg: BrainConfig,
+    *,
+    slug: str,
+    frontmatter: dict[str, Any] | None = None,
+    content: str = "",
+    page_type: str = "",
+) -> None:
+    norm_slug = slug.strip().lower()
+    if norm_slug.endswith(".md"):
+        norm_slug = norm_slug[:-3]
+    fm = frontmatter or {}
+    src = str(fm.get("source") or "").strip().lower()
+    ext = str(fm.get("external_id") or fm.get("source_uid") or "").strip().lower()
+    emails = extract_person_emails(fm, content, page_type=page_type, slug=norm_slug)
+
+    if cfg.db_url:
+        with get_conn(cfg) as conn:
+            ensure_ingest_state_tables(conn)
+            if norm_slug:
+                conn.execute(
+                    "DELETE FROM suppressed_items WHERE page_slug = %s OR (kind = 'slug' AND value = %s)",
+                    (norm_slug, norm_slug),
+                )
+            if ext:
+                for cand in _suppressed_ext_keys(src, ext):
+                    conn.execute("DELETE FROM suppressed_items WHERE kind = 'external_id' AND value = %s", (cand,))
+            for em in emails:
+                conn.execute("DELETE FROM suppressed_items WHERE kind = 'email' AND value = %s", (em,))
+            conn.commit()
+
+    active = _ACTIVE_INGEST_STATE.get()
+    if active is not None and active.vault_root == cfg.vault_path.resolve():
+        active.suppressed_slugs.discard(norm_slug)
+        if ext:
+            for cand in _suppressed_ext_keys(src, ext):
+                active.suppressed_ext_ids.discard(cand)
+        for em in emails:
+            active.suppressed_emails.discard(em)
+
+
+def should_skip_ingested(
+    cfg: BrainConfig,
+    *,
+    source: str,
+    external_id: str,
+    remote_updated_at: str = "",
+    content_fingerprint: str = "",
+    expected_rel_path: str | None = None,
+    slug_hint: str = "",
+) -> bool:
+    src = str(source or "").strip().lower()
+    ext = str(external_id or "").strip()
+    if not src or not ext:
+        return False
+    vault_root = cfg.vault_path.resolve()
+    rel_slug = slug_hint.strip().lower()
+    if not rel_slug and expected_rel_path:
+        norm_rel = expected_rel_path.strip().replace("\\", "/")
+        rel_slug = (norm_rel[:-3] if norm_rel.lower().endswith(".md") else norm_rel).lower()
+    if is_suppressed_item(
+        vault_root,
+        rel_slug=rel_slug,
+        source=src,
+        external_id=ext,
+        cfg=cfg,
+    ):
+        return True
+    state = _get_or_load_state(vault_root, cfg)
+    rec = state.ingested.get((src, ext))
+    if rec is None:
+        return False
+    saved_slug, saved_updated, saved_fp = rec
+    if saved_slug and saved_slug.lower() in state.suppressed_slugs:
+        return True
+    if remote_updated_at and saved_updated != str(remote_updated_at):
+        return False
+    if content_fingerprint and saved_fp != str(content_fingerprint):
+        return False
+    check_rel = expected_rel_path or (f"{saved_slug}.md" if saved_slug else None)
+    if check_rel:
+        check_path = (vault_root / check_rel).resolve()
+        if not check_path.is_relative_to(vault_root) or not check_path.exists():
+            return False
+    return True
+
+
+def mark_ingested(
+    cfg: BrainConfig,
+    *,
+    source: str,
+    external_id: str,
+    page_slug: str = "",
+    remote_updated_at: str = "",
+    content_fingerprint: str = "",
+) -> None:
+    src = str(source or "").strip().lower()
+    ext = str(external_id or "").strip()
+    if not src or not ext:
+        return
+    norm_slug = page_slug.strip().lower()
+    if norm_slug.endswith(".md"):
+        norm_slug = norm_slug[:-3]
+    upd = str(remote_updated_at or "")
+    fp = str(content_fingerprint or "")
+    vault_root = cfg.vault_path.resolve()
+
+    if cfg.db_url:
+        with get_conn(cfg) as conn:
+            ensure_ingest_state_tables(conn)
+            conn.execute(
+                """
+                INSERT INTO ingested_items (source, external_id, page_slug, remote_updated_at, content_fingerprint, last_seen_at)
+                VALUES (%s, %s, %s, %s, %s, NOW())
+                ON CONFLICT (source, external_id) DO UPDATE SET
+                    page_slug = CASE WHEN EXCLUDED.page_slug <> '' THEN EXCLUDED.page_slug ELSE ingested_items.page_slug END,
+                    remote_updated_at = EXCLUDED.remote_updated_at,
+                    content_fingerprint = EXCLUDED.content_fingerprint,
+                    last_seen_at = NOW()
+                """,
+                (src, ext, norm_slug, upd, fp),
+            )
+            conn.commit()
+
+    active = _ACTIVE_INGEST_STATE.get()
+    if active is not None and active.vault_root == vault_root:
+        active.ingested[(src, ext)] = (norm_slug, upd, fp)
+        if not cfg.db_url:
+            active.local_cache_dirty = True
+    elif not cfg.db_url:
+        ingested = _load_local_ingest_map(vault_root)
+        ingested[(src, ext)] = (norm_slug, upd, fp)
+        _save_local_ingest_map(vault_root, ingested)
+
+
+def stable_content_fingerprint(payload: Any) -> str:
+    raw = json.dumps(payload, sort_keys=True, ensure_ascii=False, default=str)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:24]
+
+
 def write_vault_note(
     vault_path: Path,
     rel_dir: str,
     slug_stem: str,
     frontmatter: dict[str, Any],
     body: str,
-) -> Path:
+    *,
+    cfg: BrainConfig | None = None,
+) -> Path | None:
     vault_root = vault_path.resolve()
     dest = (vault_root / rel_dir / f"{slug_stem}.md").resolve()
     if not dest.is_relative_to(vault_root):
         raise ValueError(f"Refusing to write outside vault: {dest}")
+    rel_posix = dest.relative_to(vault_root).as_posix()
+    rel_slug = (rel_posix[:-3] if rel_posix.lower().endswith(".md") else rel_posix).lower()
+    src = str(frontmatter.get("source") or "").strip().lower()
+    ext_id = str(frontmatter.get("external_id") or frontmatter.get("source_uid") or "").strip()
+    person_emails = (
+        extract_person_emails(
+            frontmatter,
+            body,
+            page_type=str(frontmatter.get("type") or ""),
+            slug=rel_slug,
+        )
+        if (str(frontmatter.get("type") or "").strip().lower() == "person" or rel_slug.startswith("people/"))
+        else set()
+    )
+    if is_suppressed_item(
+        vault_root,
+        rel_slug=rel_slug,
+        emails=person_emails,
+        source=src,
+        external_id=ext_id,
+        cfg=cfg,
+    ):
+        return None
     dest.parent.mkdir(parents=True, exist_ok=True)
     safe_body = redact_secrets_in_text(body)
     safe_fm: dict[str, Any] = {}
@@ -161,6 +678,10 @@ def write_vault_note(
         except OSError:
             pass
     dest.write_text(rendered, encoding="utf-8")
+    if person_emails:
+        active = _ACTIVE_INGEST_STATE.get()
+        if active is not None and active.vault_root == vault_root:
+            active.active_person_emails.update(person_emails)
     return dest
 
 
@@ -206,14 +727,20 @@ def ensure_attendee_person_stubs(
     *,
     source: str = "calendar",
     self_emails: set[str] | None = None,
+    cfg: BrainConfig | None = None,
 ) -> int:
     """Create non-destructive person notes in people/ for external meeting attendees."""
+    vault_root = vault_path.resolve()
     own = {e.lower().strip() for e in (self_emails or set()) if e}
+    state = _get_or_load_state(vault_root, cfg)
+    known_emails = set(state.active_person_emails)
     created = 0
     for att in attendees:
         email = str(att.get("email") or "").strip().lower()
         name = str(att.get("name") or "").strip()
         if email and (email in own or any(skip in email for skip in _SKIP_EMAIL_SUBSTRINGS)):
+            continue
+        if email and (email in state.suppressed_emails or email in known_emails):
             continue
         if not name and email:
             local = email.split("@", 1)[0]
@@ -223,8 +750,13 @@ def ensure_attendee_person_stubs(
         stem = slugify(name)
         if not stem:
             continue
-        dest = (vault_path / "people" / f"{stem}.md").resolve()
+        rel_slug = f"people/{stem}".lower()
+        if rel_slug in state.suppressed_slugs or (vault_root / ".trash" / f"{rel_slug}.md").exists():
+            continue
+        dest = (vault_root / "people" / f"{stem}.md").resolve()
         if dest.exists():
+            if email:
+                known_emails.add(email)
             continue
         company = str(att.get("company") or "").strip() or (infer_company_from_email(email) if email else None)
         fm: dict[str, Any] = {
@@ -242,6 +774,10 @@ def ensure_attendee_person_stubs(
             lines.append(f"- **Company:** [[{company}]]")
         if email:
             lines.append(f"- **Email:** {email}")
-        write_vault_note(vault_path, "people", stem, fm, "\n".join(lines) + "\n")
-        created += 1
+        written = write_vault_note(vault_path, "people", stem, fm, "\n".join(lines) + "\n", cfg=cfg)
+        if written is not None:
+            created += 1
+            if email:
+                known_emails.add(email)
+                state.active_person_emails.add(email)
     return created

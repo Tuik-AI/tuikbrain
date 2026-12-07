@@ -16,9 +16,13 @@ from tuikbrain.config import BrainConfig
 from tuikbrain.connectors.creds import (
     ensure_attendee_person_stubs,
     get_cursor,
+    ingest_session,
     load_cred,
+    mark_ingested,
     save_cred,
     set_cursor,
+    should_skip_ingested,
+    stable_content_fingerprint,
     write_vault_note,
 )
 from tuikbrain.connectors.mcp_oauth import (
@@ -131,30 +135,39 @@ async def _pull_granola_mcp_notes() -> list[dict[str, Any]]:
 def ingest_granola_mcp(cfg: BrainConfig) -> dict[str, Any]:
     if not has_granola_oauth():
         return {"status": "skipped", "reason": "Granola MCP OAuth not connected", "written": 0}
-    try:
-        notes = asyncio.run(_pull_granola_mcp_notes())
-    except BaseException as exc:
-        if "OAuthFlowError" in repr(exc) or "redirect handler" in str(exc).lower():
-            raise RuntimeError("Granola sign-in expired — tap /connect granola to reconnect.") from exc
-        raise
-    written = 0
-    for n in notes:
-        if not isinstance(n, dict):
-            continue
-        nid = str(n.get("id") or "")
-        title = str(n.get("title") or "Granola Meeting").strip()
-        created_at = str(n.get("date") or n.get("created_at") or n.get("meeting_at") or "")
-        attendees_raw = n.get("attendees") or []
-        attendees = [
-            str(a.get("name") or a.get("email")) if isinstance(a, dict) else str(a)
-            for a in attendees_raw
-            if a
-        ]
-        summary = str(n.get("summary") or n.get("notes_markdown") or n.get("summary_markdown") or n.get("private_notes") or "")
-        _render_granola_note(cfg, nid or slugify(title), title, created_at, attendees, summary)
-        written += 1
-    set_cursor(cfg, "native:granola_mcp", {"count": written})
-    return {"status": "ok", "source": "granola_mcp_oauth", "written": written}
+    with ingest_session(cfg):
+        try:
+            notes = asyncio.run(_pull_granola_mcp_notes())
+        except BaseException as exc:
+            if "OAuthFlowError" in repr(exc) or "redirect handler" in str(exc).lower():
+                raise RuntimeError("Granola sign-in expired — tap /connect granola to reconnect.") from exc
+            raise
+        written = 0
+        for n in notes:
+            if not isinstance(n, dict):
+                continue
+            nid = str(n.get("id") or "")
+            title = str(n.get("title") or "Granola Meeting").strip()
+            created_at = str(n.get("date") or n.get("created_at") or n.get("meeting_at") or "")
+            attendees_raw = n.get("attendees") or []
+            attendees = [
+                str(a.get("name") or a.get("email")) if isinstance(a, dict) else str(a)
+                for a in attendees_raw
+                if a
+            ]
+            summary = str(n.get("summary") or n.get("notes_markdown") or n.get("summary_markdown") or n.get("private_notes") or "")
+            if _render_granola_note(
+                cfg,
+                nid or slugify(title),
+                title,
+                created_at,
+                attendees,
+                summary,
+                remote_updated_at=str(n.get("updated_at") or ""),
+            ):
+                written += 1
+        set_cursor(cfg, "native:granola_mcp", {"count": written})
+        return {"status": "ok", "source": "granola_mcp_oauth", "written": written}
 
 
 def connect_granola(api_key: str) -> dict[str, Any]:
@@ -186,8 +199,20 @@ def _render_granola_note(
     attendees: list[str],
     summary: str,
     transcript_text: str = "",
-) -> None:
+    *,
+    remote_updated_at: str = "",
+) -> bool:
     stem = slugify(f"{created_at[:10]}-{title[:48]}-{note_id[:10]}")
+    fp = stable_content_fingerprint([title, created_at, attendees, summary, transcript_text])
+    if note_id and should_skip_ingested(
+        cfg,
+        source="granola",
+        external_id=note_id,
+        remote_updated_at=remote_updated_at,
+        content_fingerprint=fp,
+        expected_rel_path=f"meetings/{stem}.md",
+    ):
+        return False
     fm = {
         "type": "meeting",
         "title": title,
@@ -206,13 +231,25 @@ def _render_granola_note(
         parts.extend(["", "## Summary", summary.strip()])
     if transcript_text:
         parts.extend(["", "## Transcript", transcript_text.strip()])
-    write_vault_note(cfg.vault_path, "meetings", stem, fm, "\n".join(parts) + "\n")
+    written_path = write_vault_note(cfg.vault_path, "meetings", stem, fm, "\n".join(parts) + "\n", cfg=cfg)
+    if note_id:
+        mark_ingested(
+            cfg,
+            source="granola",
+            external_id=note_id,
+            page_slug=f"meetings/{stem}",
+            remote_updated_at=remote_updated_at,
+            content_fingerprint=fp,
+        )
+    if written_path is None:
+        return False
     att_objs = [
         {"name": a if "@" not in a else "", "email": a if "@" in a else ""}
         for a in attendees
         if a
     ]
-    ensure_attendee_person_stubs(cfg.vault_path, att_objs, source="granola")
+    ensure_attendee_person_stubs(cfg.vault_path, att_objs, source="granola", cfg=cfg)
+    return True
 
 
 def ingest_granola_api(cfg: BrainConfig, *, include_transcript: bool = False) -> dict[str, Any]:
@@ -220,54 +257,74 @@ def ingest_granola_api(cfg: BrainConfig, *, include_transcript: bool = False) ->
     if not key:
         return {"status": "skipped", "reason": "Granola API key not configured", "written": 0}
 
-    _, last_sync = get_cursor(cfg, "native:granola")
-    since = (last_sync or (datetime.now(UTC) - timedelta(days=30))).date().isoformat()
-    headers = {"Authorization": f"Bearer {key}"}
+    with ingest_session(cfg):
+        _, last_sync = get_cursor(cfg, "native:granola")
+        since = (last_sync or (datetime.now(UTC) - timedelta(days=30))).date().isoformat()
+        headers = {"Authorization": f"Bearer {key}"}
 
-    written = 0
-    cursor: str | None = None
-    with httpx.Client(timeout=30.0, headers=headers) as client:
-        while True:
-            params: dict[str, Any] = {"created_after": since}
-            if cursor:
-                params["cursor"] = cursor
-            r = client.get(f"{GRANOLA_API_BASE}/notes", params=params)
-            r.raise_for_status()
-            data = r.json()
-            for n in data.get("notes") or []:
-                nid = str(n.get("id") or "")
-                title = str(n.get("title") or "Granola Meeting").strip()
-                created_at = str(n.get("created_at") or n.get("meeting_at") or "")
-                attendees = [
-                    str(a.get("name") or a.get("email"))
-                    for a in (n.get("attendees") or [])
-                    if isinstance(a, dict) and (a.get("name") or a.get("email"))
-                ]
-                summary = str(n.get("summary_markdown") or n.get("summary_text") or "")
-                transcript_text = ""
-                if include_transcript and nid:
-                    det = client.get(
-                        f"{GRANOLA_API_BASE}/notes/{nid}",
-                        params={"include": "transcript"},
-                    )
-                    if det.status_code == 200:
-                        djson = det.json()
-                        summary = summary or str(djson.get("summary_markdown") or djson.get("summary_text") or "")
-                        utts = djson.get("transcript") or []
-                        if isinstance(utts, list):
-                            transcript_text = "\n".join(
-                                f"- **{u.get('speaker', {}).get('source', 'speaker')}**: {u.get('text', '')}"
-                                for u in utts
-                                if isinstance(u, dict) and u.get("text")
-                            )
-                _render_granola_note(cfg, nid, title, created_at, attendees, summary, transcript_text)
-                written += 1
-            if not data.get("hasMore") or not data.get("cursor"):
-                break
-            cursor = data["cursor"]
+        written = 0
+        cursor: str | None = None
+        with httpx.Client(timeout=30.0, headers=headers) as client:
+            while True:
+                params: dict[str, Any] = {"created_after": since}
+                if cursor:
+                    params["cursor"] = cursor
+                r = client.get(f"{GRANOLA_API_BASE}/notes", params=params)
+                r.raise_for_status()
+                data = r.json()
+                for n in data.get("notes") or []:
+                    nid = str(n.get("id") or "")
+                    title = str(n.get("title") or "Granola Meeting").strip()
+                    created_at = str(n.get("created_at") or n.get("meeting_at") or "")
+                    remote_upd = str(n.get("updated_at") or "")
+                    stem = slugify(f"{created_at[:10]}-{title[:48]}-{nid[:10]}")
+                    if nid and should_skip_ingested(
+                        cfg,
+                        source="granola",
+                        external_id=nid,
+                        remote_updated_at=remote_upd,
+                        expected_rel_path=f"meetings/{stem}.md",
+                    ):
+                        continue
+                    attendees = [
+                        str(a.get("name") or a.get("email"))
+                        for a in (n.get("attendees") or [])
+                        if isinstance(a, dict) and (a.get("name") or a.get("email"))
+                    ]
+                    summary = str(n.get("summary_markdown") or n.get("summary_text") or "")
+                    transcript_text = ""
+                    if include_transcript and nid:
+                        det = client.get(
+                            f"{GRANOLA_API_BASE}/notes/{nid}",
+                            params={"include": "transcript"},
+                        )
+                        if det.status_code == 200:
+                            djson = det.json()
+                            summary = summary or str(djson.get("summary_markdown") or djson.get("summary_text") or "")
+                            utts = djson.get("transcript") or []
+                            if isinstance(utts, list):
+                                transcript_text = "\n".join(
+                                    f"- **{u.get('speaker', {}).get('source', 'speaker')}**: {u.get('text', '')}"
+                                    for u in utts
+                                    if isinstance(u, dict) and u.get("text")
+                                )
+                    if _render_granola_note(
+                        cfg,
+                        nid,
+                        title,
+                        created_at,
+                        attendees,
+                        summary,
+                        transcript_text,
+                        remote_updated_at=remote_upd,
+                    ):
+                        written += 1
+                if not data.get("hasMore") or not data.get("cursor"):
+                    break
+                cursor = data["cursor"]
 
-    set_cursor(cfg, "native:granola", {"created_after": since, "count": written})
-    return {"status": "ok", "written": written}
+        set_cursor(cfg, "native:granola", {"created_after": since, "count": written})
+        return {"status": "ok", "written": written}
 
 
 def ingest_granola_cache(cfg: BrainConfig, cache_path: Path | None = None) -> dict[str, Any]:
@@ -286,19 +343,28 @@ def ingest_granola_cache(cfg: BrainConfig, cache_path: Path | None = None) -> di
         state = json.loads(state)
     docs = ((state or {}).get("state") or {}).get("documents") or {}
     written = 0
-    for doc_id, doc in docs.items():
-        if not isinstance(doc, dict):
-            continue
-        title = str(doc.get("title") or "Granola Note").strip()
-        created_at = str(doc.get("created_at") or "")
-        summary = str(doc.get("notes_markdown") or doc.get("notes_plain") or "")
-        attendees = [
-            str(p.get("name") or p.get("email"))
-            for p in (doc.get("people") or [])
-            if isinstance(p, dict) and (p.get("name") or p.get("email"))
-        ]
-        _render_granola_note(cfg, str(doc_id), title, created_at, attendees, summary)
-        written += 1
+    with ingest_session(cfg):
+        for doc_id, doc in docs.items():
+            if not isinstance(doc, dict):
+                continue
+            title = str(doc.get("title") or "Granola Note").strip()
+            created_at = str(doc.get("created_at") or "")
+            summary = str(doc.get("notes_markdown") or doc.get("notes_plain") or "")
+            attendees = [
+                str(p.get("name") or p.get("email"))
+                for p in (doc.get("people") or [])
+                if isinstance(p, dict) and (p.get("name") or p.get("email"))
+            ]
+            if _render_granola_note(
+                cfg,
+                str(doc_id),
+                title,
+                created_at,
+                attendees,
+                summary,
+                remote_updated_at=str(doc.get("updated_at") or ""),
+            ):
+                written += 1
     return {"status": "ok", "written": written, "source": str(target)}
 
 

@@ -17,9 +17,14 @@ from tuikbrain.config import BrainConfig, load_config, load_env
 from tuikbrain.connectors.creds import (
     ensure_attendee_person_stubs,
     get_cursor,
+    ingest_session,
+    is_suppressed_item,
     load_cred,
+    mark_ingested,
     save_cred,
     set_cursor,
+    should_skip_ingested,
+    stable_content_fingerprint,
     write_vault_note,
 )
 from tuikbrain.connectors.google_ingest import (
@@ -739,6 +744,7 @@ def _fetch_composio_gmail_messages(
     api_key: str,
     acc_id: str,
     query: str,
+    cfg: BrainConfig | None = None,
 ) -> list[dict[str, Any]]:
     if is_consumer_key(api_key):
         data = _execute_composio_tool(
@@ -770,6 +776,8 @@ def _fetch_composio_gmail_messages(
         mid = str(m.get("id") or "")
         if not mid:
             continue
+        if cfg is not None and should_skip_ingested(cfg, source="gmail", external_id=mid):
+            continue
         msg = _proxy_request(
             client,
             api_key=api_key,
@@ -792,10 +800,12 @@ def _write_gmail_message_note(
     acc_id: str,
     account_alias: str | None,
     msg: dict[str, Any],
-) -> int:
+) -> tuple[bool, int]:
     mid = str(msg.get("id") or msg.get("messageId") or "")
     if not mid:
-        return 0
+        return False, 0
+    if should_skip_ingested(cfg, source="gmail", external_id=mid):
+        return False, 0
     payload = msg.get("payload") or {}
     if not payload and is_consumer_key(api_key) and not (msg.get("subject") or msg.get("messageText")):
         try:
@@ -837,12 +847,17 @@ def _write_gmail_message_note(
         fm["account_alias"] = alias_clean
     acc_line = f"- **Account:** {alias_clean}\n" if alias_clean else ""
     md = f"# {subject}\n\n{acc_line}- **From:** {sender}\n- **To:** {to}\n- **Date:** {date_hdr}\n\n{body}\n"
-    write_vault_note(cfg.vault_path, "notes", stem, fm, md)
-    return ensure_attendee_person_stubs(
+    written_path = write_vault_note(cfg.vault_path, "notes", stem, fm, md, cfg=cfg)
+    mark_ingested(cfg, source="gmail", external_id=mid, page_slug=f"notes/{stem}")
+    if written_path is None:
+        return False, 0
+    stubs = ensure_attendee_person_stubs(
         cfg.vault_path,
         _extract_sender_stub(sender),
         source="gmail",
+        cfg=cfg,
     )
+    return True, stubs
 
 
 def ingest_composio_gmail(
@@ -858,26 +873,27 @@ def ingest_composio_gmail(
     if not acc_id:
         return {"status": "skipped", "reason": "Gmail not connected", "written": 0}
 
-    cursor_key = f"composio:gmail:{acc_id}"
-    _, last_sync = get_cursor(cfg, cursor_key)
-    if last_sync is None:
-        _, last_sync = get_cursor(cfg, "composio:gmail")
-    days = 14 if last_sync is None else max(1, int((datetime.now(UTC) - last_sync).days) + 2)
-    q = f"newer_than:{days}d -category:promotions -category:social"
+    with ingest_session(cfg):
+        cursor_key = f"composio:gmail:{acc_id}"
+        _, last_sync = get_cursor(cfg, cursor_key)
+        if last_sync is None:
+            _, last_sync = get_cursor(cfg, "composio:gmail")
+        days = 14 if last_sync is None else max(1, int((datetime.now(UTC) - last_sync).days) + 2)
+        q = f"newer_than:{days}d -category:promotions -category:social"
 
-    written = 0
-    person_stubs = 0
-    with httpx.Client(timeout=30.0) as client:
-        for msg in _fetch_composio_gmail_messages(client, api_key=api_key, acc_id=acc_id, query=q):
-            stubs = _write_gmail_message_note(
-                cfg, client, api_key=api_key, acc_id=acc_id, account_alias=account_alias, msg=msg
-            )
-            if str(msg.get("id") or msg.get("messageId") or ""):
-                person_stubs += stubs
-                written += 1
+        written = 0
+        person_stubs = 0
+        with httpx.Client(timeout=30.0) as client:
+            for msg in _fetch_composio_gmail_messages(client, api_key=api_key, acc_id=acc_id, query=q, cfg=cfg):
+                wrote, stubs = _write_gmail_message_note(
+                    cfg, client, api_key=api_key, acc_id=acc_id, account_alias=account_alias, msg=msg
+                )
+                if wrote:
+                    person_stubs += stubs
+                    written += 1
 
-    set_cursor(cfg, cursor_key, {"count": written, "person_stubs": person_stubs})
-    return {"status": "ok", "written": written, "person_stubs": person_stubs, "account_id": acc_id}
+        set_cursor(cfg, cursor_key, {"count": written, "person_stubs": person_stubs})
+        return {"status": "ok", "written": written, "person_stubs": person_stubs, "account_id": acc_id}
 
 
 # ---------------------------------------------------------------------------
@@ -1014,6 +1030,7 @@ def _fetch_outlook_calendar_window_via_composio(
                     "attendees": att_objs,
                     "description": str(ev.get("bodyPreview") or "").strip(),
                     "location": str(loc).strip(),
+                    "updated": str(ev.get("lastModifiedDateTime") or "").strip(),
                 }
             )
     return out
@@ -1080,6 +1097,7 @@ def _write_calendar_event_notes(
     person_stubs = 0
     alias_clean = (account_alias or "").strip()
     acc_line = f"- **Calendar:** {alias_clean}\n" if alias_clean else ""
+    ing_source = "outlook_cal" if source == "outlook" else source
     for ev in events:
         ev_id = str(ev.get("uid") or "")
         summary = str(ev.get("summary") or "Calendar Event").strip()
@@ -1090,6 +1108,28 @@ def _write_calendar_event_notes(
         desc = str(ev.get("description") or "").strip()
         id_tail = ev_id[-8:] if stem_prefix else ev_id[:8]
         stem = slugify(f"{stem_prefix}{start[:10]}-{summary[:44]}-{id_tail}")
+        ev_ext = f"{ev_id}|{start}" if start else ev_id
+        ev_fp = stable_content_fingerprint([summary, start, attendee_emails, desc, ev.get("updated") or "", alias_clean])
+        if ev_ext and (
+            should_skip_ingested(
+                cfg,
+                source=ing_source,
+                external_id=ev_ext,
+                content_fingerprint=ev_fp,
+                expected_rel_path=f"meetings/{stem}.md",
+            )
+            or (
+                ev_id
+                and is_suppressed_item(
+                    cfg.vault_path,
+                    rel_slug=f"meetings/{stem}",
+                    source=source,
+                    external_id=ev_id,
+                    cfg=cfg,
+                )
+            )
+        ):
+            continue
         fm: dict[str, Any] = {
             "type": "meeting",
             "title": summary,
@@ -1109,9 +1149,18 @@ def _write_calendar_event_notes(
             f"- **Attendees:** {', '.join(attendees)}\n\n"
             f"{desc}\n"
         )
-        write_vault_note(cfg.vault_path, "meetings", stem, fm, body)
-        person_stubs += ensure_attendee_person_stubs(cfg.vault_path, atts, source=source)
-        written += 1
+        written_path = write_vault_note(cfg.vault_path, "meetings", stem, fm, body, cfg=cfg)
+        if ev_ext:
+            mark_ingested(
+                cfg,
+                source=ing_source,
+                external_id=ev_ext,
+                page_slug=f"meetings/{stem}",
+                content_fingerprint=ev_fp,
+            )
+        if written_path is not None:
+            person_stubs += ensure_attendee_person_stubs(cfg.vault_path, atts, source=source, cfg=cfg)
+            written += 1
     return written, person_stubs
 
 
@@ -1128,21 +1177,22 @@ def ingest_composio_calendar(
     if not acc_id:
         return {"status": "skipped", "reason": "Google Calendar not connected", "written": 0}
 
-    cursor_key = f"composio:googlecalendar:{acc_id}"
-    _, last_sync = get_cursor(cfg, cursor_key)
-    if last_sync is None:
-        _, last_sync = get_cursor(cfg, "composio:googlecalendar")
-    now = datetime.now(UTC)
-    since = last_sync or (now - timedelta(days=14))
-    until = now + timedelta(days=14)
-    events = _fetch_google_calendar_window_via_composio(
-        api_key=api_key, account_id=acc_id, start_utc=since, end_utc=until
-    )
-    written, person_stubs = _write_calendar_event_notes(
-        cfg, events, source="googlecalendar", acc_id=acc_id, account_alias=account_alias
-    )
-    set_cursor(cfg, cursor_key, {"since": since.isoformat(), "count": written, "person_stubs": person_stubs})
-    return {"status": "ok", "written": written, "person_stubs": person_stubs, "account_id": acc_id}
+    with ingest_session(cfg):
+        cursor_key = f"composio:googlecalendar:{acc_id}"
+        _, last_sync = get_cursor(cfg, cursor_key)
+        if last_sync is None:
+            _, last_sync = get_cursor(cfg, "composio:googlecalendar")
+        now = datetime.now(UTC)
+        since = last_sync or (now - timedelta(days=14))
+        until = now + timedelta(days=14)
+        events = _fetch_google_calendar_window_via_composio(
+            api_key=api_key, account_id=acc_id, start_utc=since, end_utc=until
+        )
+        written, person_stubs = _write_calendar_event_notes(
+            cfg, events, source="googlecalendar", acc_id=acc_id, account_alias=account_alias
+        )
+        set_cursor(cfg, cursor_key, {"since": since.isoformat(), "count": written, "person_stubs": person_stubs})
+        return {"status": "ok", "written": written, "person_stubs": person_stubs, "account_id": acc_id}
 
 
 # ---------------------------------------------------------------------------
@@ -1192,6 +1242,20 @@ def _sync_outlook_mail(
             if not mid:
                 continue
             subject = str(msg.get("subject") or "(No Subject)").strip()
+            stem = slugify(f"outlook-{subject[:46]}-{mid[-8:]}")
+            if should_skip_ingested(
+                cfg,
+                source="outlook_mail",
+                external_id=mid,
+                expected_rel_path=f"notes/{stem}.md",
+            ) or is_suppressed_item(
+                cfg.vault_path,
+                rel_slug=f"notes/{stem}",
+                source="outlook",
+                external_id=mid,
+                cfg=cfg,
+            ):
+                continue
             from_ea = (msg.get("from") or {}).get("emailAddress") or {}
             sender_name = str(from_ea.get("name") or "").strip()
             sender_email = str(from_ea.get("address") or "").strip().lower()
@@ -1205,7 +1269,6 @@ def _sync_outlook_mail(
             body_obj = msg.get("body") or {}
             raw_body = str(body_obj.get("content") or msg.get("bodyPreview") or "")
             body_txt = _strip_html_basic(raw_body) if str(body_obj.get("contentType") or "").lower() == "html" else raw_body
-            stem = slugify(f"outlook-{subject[:46]}-{mid[-8:]}")
             fm: dict[str, Any] = {
                 "type": "note",
                 "title": f"Email: {subject}",
@@ -1219,12 +1282,14 @@ def _sync_outlook_mail(
             if alias_clean:
                 fm["account_alias"] = alias_clean
             md = f"# {subject}\n\n{acc_line}- **From:** {sender_disp}\n- **Date:** {received}\n\n{body_txt[:12000]}\n"
-            write_vault_note(cfg.vault_path, "notes", stem, fm, md)
-            if sender_email:
-                person_stubs += ensure_attendee_person_stubs(
-                    cfg.vault_path, [{"name": sender_name, "email": sender_email}], source="outlook"
-                )
-            mail_written += 1
+            written_path = write_vault_note(cfg.vault_path, "notes", stem, fm, md, cfg=cfg)
+            mark_ingested(cfg, source="outlook_mail", external_id=mid, page_slug=f"notes/{stem}")
+            if written_path is not None:
+                if sender_email:
+                    person_stubs += ensure_attendee_person_stubs(
+                        cfg.vault_path, [{"name": sender_name, "email": sender_email}], source="outlook", cfg=cfg
+                    )
+                mail_written += 1
     except Exception as exc:
         logger.debug("Outlook mail sync skipped for %s: %s", acc_id, exc)
     return mail_written, person_stubs
@@ -1261,6 +1326,7 @@ def _sync_outlook_contacts(
                 query_params={"$top": 100, "$select": "id,displayName,emailAddresses,companyName,jobTitle,mobilePhone"},
             )
         for c in (cdata.get("value") if isinstance(cdata, dict) else None) or []:
+            cid = str(c.get("id") or "").strip()
             name = str(c.get("displayName") or "").strip()
             emails = [str(e.get("address") or "").strip().lower() for e in (c.get("emailAddresses") or []) if isinstance(e, dict)]
             email = next((e for e in emails if e), "")
@@ -1270,6 +1336,16 @@ def _sync_outlook_contacts(
             role = str(c.get("jobTitle") or "").strip()
             phone = str(c.get("mobilePhone") or "").strip()
             stem = slugify(name or email.split("@")[0])
+            ext_key = cid or email
+            fp = stable_content_fingerprint([name, email, company, role, phone])
+            if ext_key and should_skip_ingested(
+                cfg,
+                source="outlook_contact",
+                external_id=ext_key,
+                content_fingerprint=fp,
+                expected_rel_path=f"people/{stem}.md",
+            ):
+                continue
             fm: dict[str, Any] = {
                 "type": "person",
                 "title": name or email,
@@ -1280,6 +1356,8 @@ def _sync_outlook_contacts(
                 "role": role,
                 "phone": phone,
             }
+            if cid:
+                fm["external_id"] = cid
             lines = [f"# {name or email}", ""]
             if role or company:
                 lines.append(f"- **Role:** {role}" + (f" at [[{company}]]" if company else ""))
@@ -1287,8 +1365,17 @@ def _sync_outlook_contacts(
                 lines.append(f"- **Email:** {email}")
             if phone:
                 lines.append(f"- **Phone:** {phone}")
-            write_vault_note(cfg.vault_path, "people", stem, fm, "\n".join(lines) + "\n")
-            contacts_written += 1
+            written_path = write_vault_note(cfg.vault_path, "people", stem, fm, "\n".join(lines) + "\n", cfg=cfg)
+            if ext_key:
+                mark_ingested(
+                    cfg,
+                    source="outlook_contact",
+                    external_id=ext_key,
+                    page_slug=f"people/{stem}",
+                    content_fingerprint=fp,
+                )
+            if written_path is not None:
+                contacts_written += 1
     except Exception as exc:
         logger.debug("Outlook contacts sync skipped for %s: %s", acc_id, exc)
     return contacts_written
@@ -1307,47 +1394,48 @@ def ingest_composio_outlook(
     if not acc_id:
         return {"status": "skipped", "reason": "Outlook not connected", "written": 0}
 
-    cursor_key = f"composio:outlook:{acc_id}"
-    now = datetime.now(UTC)
-    _, last_sync = get_cursor(cfg, cursor_key)
-    if last_sync is None:
-        _, last_sync = get_cursor(cfg, "composio:outlook")
-    since = last_sync or (now - timedelta(days=14))
-    until = now + timedelta(days=14)
+    with ingest_session(cfg):
+        cursor_key = f"composio:outlook:{acc_id}"
+        now = datetime.now(UTC)
+        _, last_sync = get_cursor(cfg, cursor_key)
+        if last_sync is None:
+            _, last_sync = get_cursor(cfg, "composio:outlook")
+        since = last_sync or (now - timedelta(days=14))
+        until = now + timedelta(days=14)
 
-    cal_written = 0
-    cal_stubs = 0
-    with httpx.Client(timeout=30.0) as client:
-        mail_written, mail_stubs = _sync_outlook_mail(
-            cfg, client, api_key=api_key, acc_id=acc_id, account_alias=account_alias
+        cal_written = 0
+        cal_stubs = 0
+        with httpx.Client(timeout=30.0) as client:
+            mail_written, mail_stubs = _sync_outlook_mail(
+                cfg, client, api_key=api_key, acc_id=acc_id, account_alias=account_alias
+            )
+            try:
+                events = _fetch_outlook_calendar_window_via_composio(
+                    api_key=api_key, account_id=acc_id, start_utc=since, end_utc=until
+                )
+                cal_written, cal_stubs = _write_calendar_event_notes(
+                    cfg, events, source="outlook", acc_id=acc_id, account_alias=account_alias, stem_prefix="outlook-"
+                )
+            except Exception as exc:
+                logger.debug("Outlook calendar sync skipped for %s: %s", acc_id, exc)
+            contacts_written = _sync_outlook_contacts(cfg, client, api_key=api_key, acc_id=acc_id)
+
+        person_stubs = mail_stubs + cal_stubs
+        total = mail_written + cal_written + contacts_written
+        set_cursor(
+            cfg,
+            cursor_key,
+            {"mail": mail_written, "calendar": cal_written, "contacts": contacts_written, "person_stubs": person_stubs},
         )
-        try:
-            events = _fetch_outlook_calendar_window_via_composio(
-                api_key=api_key, account_id=acc_id, start_utc=since, end_utc=until
-            )
-            cal_written, cal_stubs = _write_calendar_event_notes(
-                cfg, events, source="outlook", acc_id=acc_id, account_alias=account_alias, stem_prefix="outlook-"
-            )
-        except Exception as exc:
-            logger.debug("Outlook calendar sync skipped for %s: %s", acc_id, exc)
-        contacts_written = _sync_outlook_contacts(cfg, client, api_key=api_key, acc_id=acc_id)
-
-    person_stubs = mail_stubs + cal_stubs
-    total = mail_written + cal_written + contacts_written
-    set_cursor(
-        cfg,
-        cursor_key,
-        {"mail": mail_written, "calendar": cal_written, "contacts": contacts_written, "person_stubs": person_stubs},
-    )
-    return {
-        "status": "ok",
-        "written": total,
-        "mail": mail_written,
-        "calendar": cal_written,
-        "contacts": contacts_written,
-        "person_stubs": person_stubs,
-        "account_id": acc_id,
-    }
+        return {
+            "status": "ok",
+            "written": total,
+            "mail": mail_written,
+            "calendar": cal_written,
+            "contacts": contacts_written,
+            "person_stubs": person_stubs,
+            "account_id": acc_id,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1361,58 +1449,75 @@ def ingest_composio_notion(cfg: BrainConfig, *, account_id: str | None = None, l
     if not acc_id:
         return {"status": "skipped", "reason": "Notion not connected", "written": 0}
 
-    written = 0
-    with httpx.Client(timeout=30.0) as client:
-        data = _proxy_request(
-            client,
-            api_key=api_key,
-            toolkit_slug="notion",
-            connected_account_id=acc_id,
-            endpoint="https://api.notion.com/v1/search",
-            method="POST",
-            extra_headers={"Notion-Version": "2022-06-28"},
-            body={
-                "filter": {"property": "object", "value": "page"},
-                "sort": {"direction": "descending", "timestamp": "last_edited_time"},
-                "page_size": min(limit, 50),
-            },
-        )
-        if not isinstance(data, dict):
-            data = {}
-        for page in data.get("results") or []:
-            pid = str(page.get("id") or "")
-            if not pid:
-                continue
-            title = _extract_page_title(page)
-            edited = str(page.get("last_edited_time") or "")
-            url = str(page.get("url") or "")
-            blocks_data = _proxy_request(
+    with ingest_session(cfg):
+        written = 0
+        with httpx.Client(timeout=30.0) as client:
+            data = _proxy_request(
                 client,
                 api_key=api_key,
                 toolkit_slug="notion",
                 connected_account_id=acc_id,
-                endpoint=f"https://api.notion.com/v1/blocks/{pid}/children",
-                method="GET",
+                endpoint="https://api.notion.com/v1/search",
+                method="POST",
                 extra_headers={"Notion-Version": "2022-06-28"},
-                query_params={"page_size": 100},
+                body={
+                    "filter": {"property": "object", "value": "page"},
+                    "sort": {"direction": "descending", "timestamp": "last_edited_time"},
+                    "page_size": min(limit, 50),
+                },
             )
-            blocks = blocks_data.get("results") if isinstance(blocks_data, dict) else []
-            body_md = _render_blocks(blocks or [])
-            stem = slugify(f"notion-{title[:50]}-{pid.replace('-', '')[:8]}")
-            fm = {
-                "type": "note",
-                "title": title,
-                "source": "notion",
-                "url": url,
-                "updated_at": edited,
-                "external_id": pid,
-            }
-            content = f"# {title}\n\n{body_md}\n"
-            write_vault_note(cfg.vault_path, "notes", stem, fm, content)
-            written += 1
+            if not isinstance(data, dict):
+                data = {}
+            for page in data.get("results") or []:
+                pid = str(page.get("id") or "")
+                if not pid:
+                    continue
+                title = _extract_page_title(page)
+                edited = str(page.get("last_edited_time") or "")
+                url = str(page.get("url") or "")
+                stem = slugify(f"notion-{title[:50]}-{pid.replace('-', '')[:8]}")
+                if should_skip_ingested(
+                    cfg,
+                    source="notion",
+                    external_id=pid,
+                    remote_updated_at=edited,
+                    expected_rel_path=f"notes/{stem}.md",
+                ):
+                    continue
+                blocks_data = _proxy_request(
+                    client,
+                    api_key=api_key,
+                    toolkit_slug="notion",
+                    connected_account_id=acc_id,
+                    endpoint=f"https://api.notion.com/v1/blocks/{pid}/children",
+                    method="GET",
+                    extra_headers={"Notion-Version": "2022-06-28"},
+                    query_params={"page_size": 100},
+                )
+                blocks = blocks_data.get("results") if isinstance(blocks_data, dict) else []
+                body_md = _render_blocks(blocks or [])
+                fm = {
+                    "type": "note",
+                    "title": title,
+                    "source": "notion",
+                    "url": url,
+                    "updated_at": edited,
+                    "external_id": pid,
+                }
+                content = f"# {title}\n\n{body_md}\n"
+                written_path = write_vault_note(cfg.vault_path, "notes", stem, fm, content, cfg=cfg)
+                mark_ingested(
+                    cfg,
+                    source="notion",
+                    external_id=pid,
+                    page_slug=f"notes/{stem}",
+                    remote_updated_at=edited,
+                )
+                if written_path is not None:
+                    written += 1
 
-    set_cursor(cfg, "composio:notion", {"count": written})
-    return {"status": "ok", "written": written}
+        set_cursor(cfg, "composio:notion", {"count": written})
+        return {"status": "ok", "written": written}
 
 
 # ---------------------------------------------------------------------------
@@ -1426,82 +1531,99 @@ def ingest_composio_googledrive(cfg: BrainConfig, *, account_id: str | None = No
     if not acc_id:
         return {"status": "skipped", "reason": "Google Drive not connected", "written": 0}
 
-    written = 0
-    q = (
-        "(mimeType='application/vnd.google-apps.document' "
-        "or mimeType='text/markdown' or mimeType='text/plain') and trashed=false"
-    )
-    with httpx.Client(timeout=30.0) as client:
-        data = _proxy_request(
-            client,
-            api_key=api_key,
-            toolkit_slug="googledrive",
-            connected_account_id=acc_id,
-            endpoint="https://www.googleapis.com/drive/v3/files",
-            method="GET",
-            query_params={
-                "q": q,
-                "orderBy": "modifiedTime desc",
-                "pageSize": min(limit, 30),
-                "fields": "files(id,name,mimeType,modifiedTime,webViewLink,owners)",
-            },
+    with ingest_session(cfg):
+        written = 0
+        q = (
+            "(mimeType='application/vnd.google-apps.document' "
+            "or mimeType='text/markdown' or mimeType='text/plain') and trashed=false"
         )
-        if not isinstance(data, dict):
-            data = {}
-        for f in data.get("files") or []:
-            fid = str(f.get("id") or "")
-            name = str(f.get("name") or "Untitled Doc").strip()
-            mime = str(f.get("mimeType") or "")
-            modified = str(f.get("modifiedTime") or "")
-            url = str(f.get("webViewLink") or "")
-            if not fid:
-                continue
-            try:
-                if mime == "application/vnd.google-apps.document":
-                    exported = _proxy_request(
-                        client,
-                        api_key=api_key,
-                        toolkit_slug="googledrive",
-                        connected_account_id=acc_id,
-                        endpoint=f"https://www.googleapis.com/drive/v3/files/{fid}/export",
-                        method="GET",
-                        query_params={"mimeType": "text/plain"},
-                    )
+        with httpx.Client(timeout=30.0) as client:
+            data = _proxy_request(
+                client,
+                api_key=api_key,
+                toolkit_slug="googledrive",
+                connected_account_id=acc_id,
+                endpoint="https://www.googleapis.com/drive/v3/files",
+                method="GET",
+                query_params={
+                    "q": q,
+                    "orderBy": "modifiedTime desc",
+                    "pageSize": min(limit, 30),
+                    "fields": "files(id,name,mimeType,modifiedTime,webViewLink,owners)",
+                },
+            )
+            if not isinstance(data, dict):
+                data = {}
+            for f in data.get("files") or []:
+                fid = str(f.get("id") or "")
+                name = str(f.get("name") or "Untitled Doc").strip()
+                mime = str(f.get("mimeType") or "")
+                modified = str(f.get("modifiedTime") or "")
+                url = str(f.get("webViewLink") or "")
+                if not fid:
+                    continue
+                stem = slugify(f"gdrive-{name[:48]}-{fid[:8]}")
+                if should_skip_ingested(
+                    cfg,
+                    source="googledrive",
+                    external_id=fid,
+                    remote_updated_at=modified,
+                    expected_rel_path=f"notes/{stem}.md",
+                ):
+                    continue
+                try:
+                    if mime == "application/vnd.google-apps.document":
+                        exported = _proxy_request(
+                            client,
+                            api_key=api_key,
+                            toolkit_slug="googledrive",
+                            connected_account_id=acc_id,
+                            endpoint=f"https://www.googleapis.com/drive/v3/files/{fid}/export",
+                            method="GET",
+                            query_params={"mimeType": "text/plain"},
+                        )
+                    else:
+                        exported = _proxy_request(
+                            client,
+                            api_key=api_key,
+                            toolkit_slug="googledrive",
+                            connected_account_id=acc_id,
+                            endpoint=f"https://www.googleapis.com/drive/v3/files/{fid}",
+                            method="GET",
+                            query_params={"alt": "media"},
+                        )
+                except Exception:
+                    continue
+
+                if isinstance(exported, dict):
+                    body_txt = str(exported.get("raw_text") or exported.get("content") or exported.get("body") or "")
                 else:
-                    exported = _proxy_request(
-                        client,
-                        api_key=api_key,
-                        toolkit_slug="googledrive",
-                        connected_account_id=acc_id,
-                        endpoint=f"https://www.googleapis.com/drive/v3/files/{fid}",
-                        method="GET",
-                        query_params={"alt": "media"},
-                    )
-            except Exception:
-                continue
+                    body_txt = str(exported or "")
+                body_txt = body_txt.strip()
+                if not body_txt:
+                    continue
+                fm = {
+                    "type": "note",
+                    "title": name,
+                    "source": "googledrive",
+                    "url": url,
+                    "updated_at": modified,
+                    "external_id": fid,
+                }
+                md = f"# {name}\n\n" + (f"- **Link:** {url}\n" if url else "") + f"- **Modified:** {modified}\n\n{body_txt[:16000]}\n"
+                written_path = write_vault_note(cfg.vault_path, "notes", stem, fm, md, cfg=cfg)
+                mark_ingested(
+                    cfg,
+                    source="googledrive",
+                    external_id=fid,
+                    page_slug=f"notes/{stem}",
+                    remote_updated_at=modified,
+                )
+                if written_path is not None:
+                    written += 1
 
-            if isinstance(exported, dict):
-                body_txt = str(exported.get("raw_text") or exported.get("content") or exported.get("body") or "")
-            else:
-                body_txt = str(exported or "")
-            body_txt = body_txt.strip()
-            if not body_txt:
-                continue
-            stem = slugify(f"gdrive-{name[:48]}-{fid[:8]}")
-            fm = {
-                "type": "note",
-                "title": name,
-                "source": "googledrive",
-                "url": url,
-                "updated_at": modified,
-                "external_id": fid,
-            }
-            md = f"# {name}\n\n" + (f"- **Link:** {url}\n" if url else "") + f"- **Modified:** {modified}\n\n{body_txt[:16000]}\n"
-            write_vault_note(cfg.vault_path, "notes", stem, fm, md)
-            written += 1
-
-    set_cursor(cfg, "composio:googledrive", {"count": written})
-    return {"status": "ok", "written": written}
+        set_cursor(cfg, "composio:googledrive", {"count": written})
+        return {"status": "ok", "written": written}
 
 
 # ---------------------------------------------------------------------------
@@ -1515,93 +1637,119 @@ def ingest_composio_slack(cfg: BrainConfig, *, account_id: str | None = None, ma
     if not acc_id:
         return {"status": "skipped", "reason": "Slack not connected", "written": 0}
 
-    written = 0
-    oldest_ts = str(int((datetime.now(UTC) - timedelta(days=14)).timestamp()))
-    with httpx.Client(timeout=30.0) as client:
-        # Resolve user IDs -> display names once
-        users_map: dict[str, str] = {}
-        try:
-            udata = _proxy_request(
-                client,
-                api_key=api_key,
-                toolkit_slug="slack",
-                connected_account_id=acc_id,
-                endpoint="https://slack.com/api/users.list",
-                method="GET",
-                query_params={"limit": 200},
-            )
-            if isinstance(udata, dict):
-                for m in udata.get("members") or []:
-                    uid = str(m.get("id") or "")
-                    prof = m.get("profile") or {}
-                    uname = str(prof.get("real_name") or prof.get("display_name") or m.get("name") or uid)
-                    if uid:
-                        users_map[uid] = uname
-        except Exception as exc:
-            logger.debug("Slack users.list skipped for %s: %s", acc_id, exc)
-
-        cdata = _proxy_request(
-            client,
-            api_key=api_key,
-            toolkit_slug="slack",
-            connected_account_id=acc_id,
-            endpoint="https://slack.com/api/conversations.list",
-            method="GET",
-            query_params={
-                "types": "public_channel,private_channel",
-                "exclude_archived": "true",
-                "limit": 50,
-            },
-        )
-        channels = [
-            ch for ch in ((cdata.get("channels") if isinstance(cdata, dict) else None) or [])
-            if isinstance(ch, dict) and ch.get("is_member")
-        ][:max_channels]
-
-        for ch in channels:
-            cid = str(ch.get("id") or "")
-            cname = str(ch.get("name") or cid).strip()
-            if not cid:
-                continue
+    with ingest_session(cfg):
+        written = 0
+        oldest_ts = str(int((datetime.now(UTC) - timedelta(days=14)).timestamp()))
+        with httpx.Client(timeout=30.0) as client:
+            # Resolve user IDs -> display names once
+            users_map: dict[str, str] = {}
             try:
-                hdata = _proxy_request(
+                udata = _proxy_request(
                     client,
                     api_key=api_key,
                     toolkit_slug="slack",
                     connected_account_id=acc_id,
-                    endpoint="https://slack.com/api/conversations.history",
+                    endpoint="https://slack.com/api/users.list",
                     method="GET",
-                    query_params={"channel": cid, "oldest": oldest_ts, "limit": 35},
+                    query_params={"limit": 200},
                 )
-            except Exception:
-                continue
-            msgs = [
-                m for m in ((hdata.get("messages") if isinstance(hdata, dict) else None) or [])
-                if isinstance(m, dict) and not m.get("bot_id") and not m.get("subtype") and str(m.get("text") or "").strip()
-            ]
-            if not msgs:
-                continue
-            lines = [f"# Slack #{cname} (Recent Activity)", ""]
-            for m in reversed(msgs):
-                author = users_map.get(str(m.get("user") or ""), str(m.get("user") or "Member"))
-                ts_raw = float(m.get("ts") or 0)
-                dt_str = datetime.fromtimestamp(ts_raw, tz=UTC).strftime("%Y-%m-%d %H:%M") if ts_raw else ""
-                text = str(m.get("text") or "").strip()
-                lines.append(f"- **{author}** ({dt_str}): {text}")
-            stem = slugify(f"slack-{cname[:48]}-{cid[:8]}")
-            fm = {
-                "type": "note",
-                "title": f"Slack: #{cname}",
-                "source": "slack",
-                "channel": cname,
-                "external_id": cid,
-                "updated_at": datetime.now(UTC).isoformat(),
-            }
-            write_vault_note(cfg.vault_path, "notes", stem, fm, "\n".join(lines) + "\n")
-            written += 1
+                if isinstance(udata, dict):
+                    for m in udata.get("members") or []:
+                        uid = str(m.get("id") or "")
+                        prof = m.get("profile") or {}
+                        uname = str(prof.get("real_name") or prof.get("display_name") or m.get("name") or uid)
+                        if uid:
+                            users_map[uid] = uname
+            except Exception as exc:
+                logger.debug("Slack users.list skipped for %s: %s", acc_id, exc)
 
-    set_cursor(cfg, "composio:slack", {"channels_written": written})
-    return {"status": "ok", "written": written}
+            cdata = _proxy_request(
+                client,
+                api_key=api_key,
+                toolkit_slug="slack",
+                connected_account_id=acc_id,
+                endpoint="https://slack.com/api/conversations.list",
+                method="GET",
+                query_params={
+                    "types": "public_channel,private_channel",
+                    "exclude_archived": "true",
+                    "limit": 50,
+                },
+            )
+            channels = [
+                ch for ch in ((cdata.get("channels") if isinstance(cdata, dict) else None) or [])
+                if isinstance(ch, dict) and ch.get("is_member")
+            ][:max_channels]
+
+            for ch in channels:
+                cid = str(ch.get("id") or "")
+                cname = str(ch.get("name") or cid).strip()
+                if not cid:
+                    continue
+                stem = slugify(f"slack-{cname[:48]}-{cid[:8]}")
+                if is_suppressed_item(cfg.vault_path, rel_slug=f"notes/{stem}", source="slack", external_id=cid, cfg=cfg):
+                    continue
+                try:
+                    hdata = _proxy_request(
+                        client,
+                        api_key=api_key,
+                        toolkit_slug="slack",
+                        connected_account_id=acc_id,
+                        endpoint="https://slack.com/api/conversations.history",
+                        method="GET",
+                        query_params={"channel": cid, "oldest": oldest_ts, "limit": 35},
+                    )
+                except Exception:
+                    continue
+                msgs = [
+                    m for m in ((hdata.get("messages") if isinstance(hdata, dict) else None) or [])
+                    if isinstance(m, dict) and not m.get("bot_id") and not m.get("subtype") and str(m.get("text") or "").strip()
+                ]
+                if not msgs:
+                    continue
+                lines = [f"# Slack #{cname} (Recent Activity)", ""]
+                max_ts = 0.0
+                for m in reversed(msgs):
+                    author = users_map.get(str(m.get("user") or ""), str(m.get("user") or "Member"))
+                    ts_raw = float(m.get("ts") or 0)
+                    if ts_raw > max_ts:
+                        max_ts = ts_raw
+                    dt_str = datetime.fromtimestamp(ts_raw, tz=UTC).strftime("%Y-%m-%d %H:%M") if ts_raw else ""
+                    text = str(m.get("text") or "").strip()
+                    lines.append(f"- **{author}** ({dt_str}): {text}")
+                latest_iso = datetime.fromtimestamp(max_ts, tz=UTC).isoformat() if max_ts else ""
+                fp = stable_content_fingerprint(lines)
+                if should_skip_ingested(
+                    cfg,
+                    source="slack",
+                    external_id=cid,
+                    content_fingerprint=fp,
+                    expected_rel_path=f"notes/{stem}.md",
+                ):
+                    continue
+                fm: dict[str, Any] = {
+                    "type": "note",
+                    "title": f"Slack: #{cname}",
+                    "source": "slack",
+                    "channel": cname,
+                    "external_id": cid,
+                }
+                if latest_iso:
+                    fm["updated_at"] = latest_iso
+                written_path = write_vault_note(cfg.vault_path, "notes", stem, fm, "\n".join(lines) + "\n", cfg=cfg)
+                mark_ingested(
+                    cfg,
+                    source="slack",
+                    external_id=cid,
+                    page_slug=f"notes/{stem}",
+                    remote_updated_at=latest_iso,
+                    content_fingerprint=fp,
+                )
+                if written_path is not None:
+                    written += 1
+
+        set_cursor(cfg, "composio:slack", {"channels_written": written})
+        return {"status": "ok", "written": written}
 
 
 # ---------------------------------------------------------------------------
@@ -1621,7 +1769,7 @@ def _sync_hubspot_contacts(
             method="GET",
             query_params={
                 "limit": min(limit, 100),
-                "properties": "firstname,lastname,email,company,jobtitle,phone,lifecyclestage,hs_lead_status",
+                "properties": "firstname,lastname,email,company,jobtitle,phone,lifecyclestage,hs_lead_status,hs_lastmodifieddate",
             },
         )
         for item in (cdata.get("results") if isinstance(cdata, dict) else None) or []:
@@ -1637,7 +1785,29 @@ def _sync_hubspot_contacts(
             role = str(props.get("jobtitle") or "").strip()
             stage = str(props.get("lifecyclestage") or "").strip()
             phone = str(props.get("phone") or "").strip()
+            updated = str(props.get("hs_lastmodifieddate") or item.get("updatedAt") or "")
             stem = slugify(name)
+            ext_key = cid or email
+            fp = stable_content_fingerprint([name, email, company, role, stage, phone])
+            if (
+                ext_key
+                and should_skip_ingested(
+                    cfg,
+                    source="hubspot:contact",
+                    external_id=ext_key,
+                    remote_updated_at=updated,
+                    content_fingerprint=fp,
+                    expected_rel_path=f"people/{stem}.md",
+                )
+            ) or is_suppressed_item(
+                cfg.vault_path,
+                rel_slug=f"people/{stem}",
+                emails={email} if email else None,
+                source="hubspot",
+                external_id=cid,
+                cfg=cfg,
+            ):
+                continue
             fm = {
                 "type": "person",
                 "title": name,
@@ -1657,8 +1827,18 @@ def _sync_hubspot_contacts(
                 lines.append(f"- **Phone:** {phone}")
             if stage:
                 lines.append(f"- **CRM Stage:** {stage}")
-            write_vault_note(cfg.vault_path, "people", stem, fm, "\n".join(lines) + "\n")
-            contacts_written += 1
+            written_path = write_vault_note(cfg.vault_path, "people", stem, fm, "\n".join(lines) + "\n", cfg=cfg)
+            if ext_key:
+                mark_ingested(
+                    cfg,
+                    source="hubspot:contact",
+                    external_id=ext_key,
+                    page_slug=f"people/{stem}",
+                    remote_updated_at=updated,
+                    content_fingerprint=fp,
+                )
+            if written_path is not None:
+                contacts_written += 1
     except Exception as exc:
         logger.debug("HubSpot contacts sync skipped for %s: %s", acc_id, exc)
     return contacts_written
@@ -1678,7 +1858,7 @@ def _sync_hubspot_companies(
             method="GET",
             query_params={
                 "limit": min(limit, 100),
-                "properties": "name,domain,industry,description,city,country",
+                "properties": "name,domain,industry,description,city,country,hs_lastmodifieddate",
             },
         )
         for item in (comp_data.get("results") if isinstance(comp_data, dict) else None) or []:
@@ -1690,7 +1870,28 @@ def _sync_hubspot_companies(
             domain = str(props.get("domain") or "").strip()
             industry = str(props.get("industry") or "").strip()
             desc = str(props.get("description") or "").strip()
+            updated = str(props.get("hs_lastmodifieddate") or item.get("updatedAt") or "")
             stem = slugify(name)
+            ext_key = cid or stem
+            fp = stable_content_fingerprint([name, domain, industry, desc])
+            if (
+                ext_key
+                and should_skip_ingested(
+                    cfg,
+                    source="hubspot:company",
+                    external_id=ext_key,
+                    remote_updated_at=updated,
+                    content_fingerprint=fp,
+                    expected_rel_path=f"companies/{stem}.md",
+                )
+            ) or is_suppressed_item(
+                cfg.vault_path,
+                rel_slug=f"companies/{stem}",
+                source="hubspot",
+                external_id=cid,
+                cfg=cfg,
+            ):
+                continue
             fm = {
                 "type": "company",
                 "title": name,
@@ -1706,8 +1907,18 @@ def _sync_hubspot_companies(
                 lines.append(f"- **Industry:** {industry}")
             if desc:
                 lines.extend(["", desc])
-            write_vault_note(cfg.vault_path, "companies", stem, fm, "\n".join(lines) + "\n")
-            companies_written += 1
+            written_path = write_vault_note(cfg.vault_path, "companies", stem, fm, "\n".join(lines) + "\n", cfg=cfg)
+            if ext_key:
+                mark_ingested(
+                    cfg,
+                    source="hubspot:company",
+                    external_id=ext_key,
+                    page_slug=f"companies/{stem}",
+                    remote_updated_at=updated,
+                    content_fingerprint=fp,
+                )
+            if written_path is not None:
+                companies_written += 1
     except Exception as exc:
         logger.debug("HubSpot companies sync skipped for %s: %s", acc_id, exc)
     return companies_written
@@ -1727,7 +1938,7 @@ def _sync_hubspot_deals(
             method="GET",
             query_params={
                 "limit": min(limit, 100),
-                "properties": "dealname,amount,dealstage,closedate,pipeline,description",
+                "properties": "dealname,amount,dealstage,closedate,pipeline,description,hs_lastmodifieddate",
             },
         )
         for item in (deal_data.get("results") if isinstance(deal_data, dict) else None) or []:
@@ -1740,7 +1951,28 @@ def _sync_hubspot_deals(
             stage = str(props.get("dealstage") or "").strip()
             closedate = str(props.get("closedate") or "").strip()
             desc = str(props.get("description") or "").strip()
+            updated = str(props.get("hs_lastmodifieddate") or item.get("updatedAt") or "")
             stem = slugify(f"deal-{dname[:48]}-{did[:8]}")
+            ext_key = did or stem
+            fp = stable_content_fingerprint([dname, amount, stage, closedate, desc])
+            if (
+                ext_key
+                and should_skip_ingested(
+                    cfg,
+                    source="hubspot:deal",
+                    external_id=ext_key,
+                    remote_updated_at=updated,
+                    content_fingerprint=fp,
+                    expected_rel_path=f"projects/{stem}.md",
+                )
+            ) or is_suppressed_item(
+                cfg.vault_path,
+                rel_slug=f"projects/{stem}",
+                source="hubspot",
+                external_id=did,
+                cfg=cfg,
+            ):
+                continue
             fm = {
                 "type": "project",
                 "title": f"Deal: {dname}",
@@ -1759,8 +1991,18 @@ def _sync_hubspot_deals(
                 lines.append(f"- **Close Date:** {closedate[:10]}")
             if desc:
                 lines.extend(["", desc])
-            write_vault_note(cfg.vault_path, "projects", stem, fm, "\n".join(lines) + "\n")
-            deals_written += 1
+            written_path = write_vault_note(cfg.vault_path, "projects", stem, fm, "\n".join(lines) + "\n", cfg=cfg)
+            if ext_key:
+                mark_ingested(
+                    cfg,
+                    source="hubspot:deal",
+                    external_id=ext_key,
+                    page_slug=f"projects/{stem}",
+                    remote_updated_at=updated,
+                    content_fingerprint=fp,
+                )
+            if written_path is not None:
+                deals_written += 1
     except Exception as exc:
         logger.debug("HubSpot deals sync skipped for %s: %s", acc_id, exc)
     return deals_written
@@ -1774,24 +2016,25 @@ def ingest_composio_hubspot(cfg: BrainConfig, *, account_id: str | None = None, 
     if not acc_id:
         return {"status": "skipped", "reason": "HubSpot not connected", "written": 0}
 
-    with httpx.Client(timeout=30.0) as client:
-        contacts_written = _sync_hubspot_contacts(cfg, client, api_key=api_key, acc_id=acc_id, limit=limit)
-        companies_written = _sync_hubspot_companies(cfg, client, api_key=api_key, acc_id=acc_id, limit=limit)
-        deals_written = _sync_hubspot_deals(cfg, client, api_key=api_key, acc_id=acc_id, limit=limit)
+    with ingest_session(cfg):
+        with httpx.Client(timeout=30.0) as client:
+            contacts_written = _sync_hubspot_contacts(cfg, client, api_key=api_key, acc_id=acc_id, limit=limit)
+            companies_written = _sync_hubspot_companies(cfg, client, api_key=api_key, acc_id=acc_id, limit=limit)
+            deals_written = _sync_hubspot_deals(cfg, client, api_key=api_key, acc_id=acc_id, limit=limit)
 
-    total = contacts_written + companies_written + deals_written
-    set_cursor(
-        cfg,
-        "composio:hubspot",
-        {"contacts": contacts_written, "companies": companies_written, "deals": deals_written},
-    )
-    return {
-        "status": "ok",
-        "written": total,
-        "contacts": contacts_written,
-        "companies": companies_written,
-        "deals": deals_written,
-    }
+        total = contacts_written + companies_written + deals_written
+        set_cursor(
+            cfg,
+            "composio:hubspot",
+            {"contacts": contacts_written, "companies": companies_written, "deals": deals_written},
+        )
+        return {
+            "status": "ok",
+            "written": total,
+            "contacts": contacts_written,
+            "companies": companies_written,
+            "deals": deals_written,
+        }
 
 
 # ---------------------------------------------------------------------------
@@ -1805,82 +2048,114 @@ def ingest_composio_clickup(cfg: BrainConfig, *, account_id: str | None = None) 
     if not acc_id:
         return {"status": "skipped", "reason": "ClickUp not connected", "written": 0}
 
-    written = 0
-    tasks_total = 0
-    with httpx.Client(timeout=30.0) as client:
-        tdata = _proxy_request(
-            client,
-            api_key=api_key,
-            toolkit_slug="clickup",
-            connected_account_id=acc_id,
-            endpoint="https://api.clickup.com/api/v2/team",
-            method="GET",
-        )
-        teams = (tdata.get("teams") if isinstance(tdata, dict) else None) or []
-        for team in teams[:3]:
-            team_id = str(team.get("id") or "")
-            team_name = str(team.get("name") or "Workspace").strip()
-            if not team_id:
-                continue
-            try:
-                tasks_data = _proxy_request(
-                    client,
-                    api_key=api_key,
-                    toolkit_slug="clickup",
-                    connected_account_id=acc_id,
-                    endpoint=f"https://api.clickup.com/api/v2/team/{team_id}/task",
-                    method="GET",
-                    query_params={
-                        "page": 0,
-                        "order_by": "updated",
-                        "reverse": "true",
-                        "include_closed": "false",
-                        "subtasks": "true",
-                    },
-                )
-            except Exception:
-                continue
-
-            grouped: dict[str, list[dict[str, Any]]] = {}
-            for task in (tasks_data.get("tasks") if isinstance(tasks_data, dict) else None) or []:
-                list_obj = task.get("list") or {}
-                list_name = str(list_obj.get("name") or "Tasks").strip()
-                grouped.setdefault(list_name, []).append(task)
-                tasks_total += 1
-
-            for list_name, tlist in grouped.items():
-                stem = slugify(f"clickup-{team_name[:24]}-{list_name[:40]}")
-                lines = [f"# ClickUp: {list_name}", "", f"- **Workspace:** {team_name}", "", "## Open Tasks", ""]
-                for task in tlist[:40]:
-                    tname = str(task.get("name") or "Untitled Task").strip()
-                    status = str((task.get("status") or {}).get("status") or "").strip()
-                    due_ms = task.get("due_date")
-                    due_str = ""
-                    if due_ms:
-                        try:
-                            due_str = " (due " + datetime.fromtimestamp(int(due_ms) / 1000, tz=UTC).strftime("%Y-%m-%d") + ")"
-                        except Exception:
-                            pass
-                    assignees = ", ".join(
-                        str(a.get("username") or a.get("email") or "")
-                        for a in (task.get("assignees") or [])
-                        if isinstance(a, dict)
+    with ingest_session(cfg):
+        written = 0
+        tasks_total = 0
+        with httpx.Client(timeout=30.0) as client:
+            tdata = _proxy_request(
+                client,
+                api_key=api_key,
+                toolkit_slug="clickup",
+                connected_account_id=acc_id,
+                endpoint="https://api.clickup.com/api/v2/team",
+                method="GET",
+            )
+            teams = (tdata.get("teams") if isinstance(tdata, dict) else None) or []
+            for team in teams[:3]:
+                team_id = str(team.get("id") or "")
+                team_name = str(team.get("name") or "Workspace").strip()
+                if not team_id:
+                    continue
+                try:
+                    tasks_data = _proxy_request(
+                        client,
+                        api_key=api_key,
+                        toolkit_slug="clickup",
+                        connected_account_id=acc_id,
+                        endpoint=f"https://api.clickup.com/api/v2/team/{team_id}/task",
+                        method="GET",
+                        query_params={
+                            "page": 0,
+                            "order_by": "updated",
+                            "reverse": "true",
+                            "include_closed": "false",
+                            "subtasks": "true",
+                        },
                     )
-                    meta_bits = [b for b in (status, assignees) if b]
-                    suffix = f" — {' · '.join(meta_bits)}" if meta_bits else ""
-                    lines.append(f"- [ ] {tname}{due_str}{suffix}")
-                fm = {
-                    "type": "project",
-                    "title": f"ClickUp: {list_name}",
-                    "source": "clickup",
-                    "workspace": team_name,
-                    "updated_at": datetime.now(UTC).isoformat(),
-                }
-                write_vault_note(cfg.vault_path, "projects", stem, fm, "\n".join(lines) + "\n")
-                written += 1
+                except Exception:
+                    continue
 
-    set_cursor(cfg, "composio:clickup", {"lists_written": written, "tasks_total": tasks_total})
-    return {"status": "ok", "written": written, "tasks": tasks_total}
+                grouped: dict[str, list[dict[str, Any]]] = {}
+                for task in (tasks_data.get("tasks") if isinstance(tasks_data, dict) else None) or []:
+                    list_obj = task.get("list") or {}
+                    list_name = str(list_obj.get("name") or "Tasks").strip()
+                    grouped.setdefault(list_name, []).append(task)
+                    tasks_total += 1
+
+                for list_name, tlist in grouped.items():
+                    stem = slugify(f"clickup-{team_name[:24]}-{list_name[:40]}")
+                    ext_key = f"{team_id}:{list_name}"
+                    lines = [f"# ClickUp: {list_name}", "", f"- **Workspace:** {team_name}", "", "## Open Tasks", ""]
+                    max_upd_ms = 0
+                    for task in tlist[:40]:
+                        tname = str(task.get("name") or "Untitled Task").strip()
+                        status = str((task.get("status") or {}).get("status") or "").strip()
+                        due_ms = task.get("due_date")
+                        upd_raw = task.get("date_updated")
+                        if upd_raw:
+                            try:
+                                max_upd_ms = max(max_upd_ms, int(upd_raw))
+                            except Exception:
+                                pass
+                        due_str = ""
+                        if due_ms:
+                            try:
+                                due_str = " (due " + datetime.fromtimestamp(int(due_ms) / 1000, tz=UTC).strftime("%Y-%m-%d") + ")"
+                            except Exception:
+                                pass
+                        assignees = ", ".join(
+                            str(a.get("username") or a.get("email") or "")
+                            for a in (task.get("assignees") or [])
+                            if isinstance(a, dict)
+                        )
+                        meta_bits = [b for b in (status, assignees) if b]
+                        suffix = f" — {' · '.join(meta_bits)}" if meta_bits else ""
+                        lines.append(f"- [ ] {tname}{due_str}{suffix}")
+                    fp = stable_content_fingerprint(lines)
+                    latest_iso = (
+                        datetime.fromtimestamp(max_upd_ms / 1000, tz=UTC).isoformat() if max_upd_ms else ""
+                    )
+                    if should_skip_ingested(
+                        cfg,
+                        source="clickup",
+                        external_id=ext_key,
+                        content_fingerprint=fp,
+                        expected_rel_path=f"projects/{stem}.md",
+                    ):
+                        continue
+                    fm: dict[str, Any] = {
+                        "type": "project",
+                        "title": f"ClickUp: {list_name}",
+                        "source": "clickup",
+                        "workspace": team_name,
+                        "external_id": ext_key,
+                    }
+                    if latest_iso:
+                        fm["updated_at"] = latest_iso
+                    written_path = write_vault_note(cfg.vault_path, "projects", stem, fm, "\n".join(lines) + "\n", cfg=cfg)
+                    mark_ingested(
+                        cfg,
+                        source="clickup",
+                        external_id=ext_key,
+                        page_slug=f"projects/{stem}",
+                        remote_updated_at=latest_iso,
+                        content_fingerprint=fp,
+                    )
+                    if written_path is not None:
+                        written += 1
+
+        set_cursor(cfg, "composio:clickup", {"lists_written": written, "tasks_total": tasks_total})
+        return {"status": "ok", "written": written, "tasks": tasks_total}
 
 
 # ---------------------------------------------------------------------------
@@ -1980,62 +2255,77 @@ def ingest_composio_granola(
 
     from tuikbrain.connectors.granola_ingest import _render_granola_note
 
-    written = 0
-    with httpx.Client(timeout=30.0) as client:
-        listed = _execute_composio_tool(
-            client,
-            api_key=api_key,
-            tool_slug="GRANOLA_MCP_LIST_MEETINGS",
-            arguments={},
-            account_id=acc_id,
-        )
-        meetings = _unwrap_composio_list_payload(
-            listed,
-            ("meetings", "notes", "results", "items", "data"),
-        )[: max(1, min(limit, 50))]
+    with ingest_session(cfg):
+        written = 0
+        with httpx.Client(timeout=30.0) as client:
+            listed = _execute_composio_tool(
+                client,
+                api_key=api_key,
+                tool_slug="GRANOLA_MCP_LIST_MEETINGS",
+                arguments={},
+                account_id=acc_id,
+            )
+            meetings = _unwrap_composio_list_payload(
+                listed,
+                ("meetings", "notes", "results", "items", "data"),
+            )[: max(1, min(limit, 50))]
 
-        ids = [str(m.get("id") or "") for m in meetings if m.get("id")]
-        detailed_by_id = _fetch_granola_meeting_details(client, api_key=api_key, acc_id=acc_id, ids=ids)
+            pending_meetings: list[dict[str, Any]] = []
+            for base_m in meetings:
+                mid = str(base_m.get("id") or "")
+                base_upd = str(base_m.get("updated_at") or "")
+                if mid and should_skip_ingested(
+                    cfg,
+                    source="granola",
+                    external_id=mid,
+                    remote_updated_at=base_upd,
+                ):
+                    continue
+                pending_meetings.append(base_m)
 
-        for base_m in meetings:
-            mid = str(base_m.get("id") or "")
-            m = detailed_by_id.get(mid) or base_m
-            title = str(m.get("title") or "Granola Meeting").strip()
-            created_at = str(m.get("date") or m.get("created_at") or m.get("meeting_at") or "")
-            attendees = [
-                a_str
-                for a in (m.get("attendees") or [])
-                if a
-                and (
-                    a_str := str(a.get("name") or a.get("email") or "").strip()
-                    if isinstance(a, dict)
-                    else str(a).strip()
+            ids = [str(m.get("id") or "") for m in pending_meetings if m.get("id")]
+            detailed_by_id = _fetch_granola_meeting_details(client, api_key=api_key, acc_id=acc_id, ids=ids)
+
+            for base_m in pending_meetings:
+                mid = str(base_m.get("id") or "")
+                m = detailed_by_id.get(mid) or base_m
+                title = str(m.get("title") or "Granola Meeting").strip()
+                created_at = str(m.get("date") or m.get("created_at") or m.get("meeting_at") or "")
+                attendees = [
+                    a_str
+                    for a in (m.get("attendees") or [])
+                    if a
+                    and (
+                        a_str := str(a.get("name") or a.get("email") or "").strip()
+                        if isinstance(a, dict)
+                        else str(a).strip()
+                    )
+                ]
+                summary = str(
+                    m.get("summary")
+                    or m.get("notes_markdown")
+                    or m.get("summary_markdown")
+                    or m.get("private_notes")
+                    or ""
                 )
-            ]
-            summary = str(
-                m.get("summary")
-                or m.get("notes_markdown")
-                or m.get("summary_markdown")
-                or m.get("private_notes")
-                or ""
-            )
-            transcript_text = str(m.get("transcript") or "")
-            if not transcript_text and mid:
-                transcript_text = _fetch_granola_transcript(client, api_key=api_key, acc_id=acc_id, mid=mid)
+                transcript_text = str(m.get("transcript") or "")
+                if not transcript_text and mid:
+                    transcript_text = _fetch_granola_transcript(client, api_key=api_key, acc_id=acc_id, mid=mid)
 
-            _render_granola_note(
-                cfg,
-                mid or slugify(title),
-                title,
-                created_at,
-                attendees,
-                summary,
-                transcript_text=transcript_text,
-            )
-            written += 1
+                if _render_granola_note(
+                    cfg,
+                    mid or slugify(title),
+                    title,
+                    created_at,
+                    attendees,
+                    summary,
+                    transcript_text=transcript_text,
+                    remote_updated_at=str(m.get("updated_at") or base_m.get("updated_at") or ""),
+                ):
+                    written += 1
 
-    set_cursor(cfg, "composio:granola_mcp", {"count": written})
-    return {"status": "ok", "written": written}
+        set_cursor(cfg, "composio:granola_mcp", {"count": written})
+        return {"status": "ok", "written": written}
 
 
 # ---------------------------------------------------------------------------
@@ -2056,43 +2346,46 @@ def ingest_composio_fireflies(
 
     from tuikbrain.connectors.fireflies_ingest import _write_fireflies_transcripts
 
-    with httpx.Client(timeout=30.0) as client:
-        listed = _execute_composio_tool(
-            client,
-            api_key=api_key,
-            tool_slug="FIREFLIES_GET_TRANSCRIPTS",
-            arguments={"limit": max(1, min(limit, 50))},
-            account_id=acc_id,
-        )
-        items = _unwrap_composio_list_payload(
-            listed,
-            ("transcripts", "data", "results", "items"),
-        )[: max(1, min(limit, 50))]
+    with ingest_session(cfg):
+        with httpx.Client(timeout=30.0) as client:
+            listed = _execute_composio_tool(
+                client,
+                api_key=api_key,
+                tool_slug="FIREFLIES_GET_TRANSCRIPTS",
+                arguments={"limit": max(1, min(limit, 50))},
+                account_id=acc_id,
+            )
+            items = _unwrap_composio_list_payload(
+                listed,
+                ("transcripts", "data", "results", "items"),
+            )[: max(1, min(limit, 50))]
 
-        detailed: list[dict[str, Any]] = []
-        for item in items:
-            tid = str(item.get("id") or "")
-            merged = dict(item)
-            if tid and not merged.get("summary"):
-                try:
-                    det = _execute_composio_tool(
-                        client,
-                        api_key=api_key,
-                        tool_slug="FIREFLIES_GET_TRANSCRIPT_BY_ID",
-                        arguments={"id": tid},
-                        account_id=acc_id,
-                    )
-                    if isinstance(det, dict):
-                        cand = det.get("transcript") or det.get("data") or det
-                        if isinstance(cand, dict) and cand.get("title"):
-                            merged = cand
-                except Exception as exc:
-                    logger.debug("Fireflies detail fetch failed for %s: %s", tid, exc)
-            detailed.append(merged)
+            detailed: list[dict[str, Any]] = []
+            for item in items:
+                tid = str(item.get("id") or "")
+                if tid and should_skip_ingested(cfg, source="fireflies", external_id=tid):
+                    continue
+                merged = dict(item)
+                if tid and not merged.get("summary"):
+                    try:
+                        det = _execute_composio_tool(
+                            client,
+                            api_key=api_key,
+                            tool_slug="FIREFLIES_GET_TRANSCRIPT_BY_ID",
+                            arguments={"id": tid},
+                            account_id=acc_id,
+                        )
+                        if isinstance(det, dict):
+                            cand = det.get("transcript") or det.get("data") or det
+                            if isinstance(cand, dict) and cand.get("title"):
+                                merged = cand
+                    except Exception as exc:
+                        logger.debug("Fireflies detail fetch failed for %s: %s", tid, exc)
+                detailed.append(merged)
 
-    written = _write_fireflies_transcripts(cfg, detailed)
-    set_cursor(cfg, "composio:fireflies", {"count": written})
-    return {"status": "ok", "written": written}
+        written = _write_fireflies_transcripts(cfg, detailed)
+        set_cursor(cfg, "composio:fireflies", {"count": written})
+        return {"status": "ok", "written": written}
 
 
 # ---------------------------------------------------------------------------
@@ -2120,53 +2413,54 @@ def ingest_composio(cfg: BrainConfig) -> dict[str, Any]:
     except Exception as exc:
         return {"status": "error", "error": str(exc), "written": 0}
 
-    results: dict[str, Any] = {}
-    total_written = 0
-    for slug, fn in _INGESTORS:
-        active_accs = [a for a in (all_accounts.get(slug) or []) if a.get("active") and a.get("id")]
-        if not active_accs:
-            continue
-        def _call_ingest(
-            acc_entry: dict[str, Any],
-            _slug: str = slug,
-            _fn: Any = fn,
-        ) -> dict[str, Any]:
-            if _slug in {"gmail", "googlecalendar", "outlook"}:
-                raw_res = _fn(cfg, account_id=acc_entry["id"], account_alias=acc_entry.get("alias"))
-            else:
-                raw_res = _fn(cfg, account_id=acc_entry["id"])
-            return dict(raw_res) if isinstance(raw_res, dict) else {"status": "ok", "written": 0}
+    with ingest_session(cfg):
+        results: dict[str, Any] = {}
+        total_written = 0
+        for slug, fn in _INGESTORS:
+            active_accs = [a for a in (all_accounts.get(slug) or []) if a.get("active") and a.get("id")]
+            if not active_accs:
+                continue
+            def _call_ingest(
+                acc_entry: dict[str, Any],
+                _slug: str = slug,
+                _fn: Any = fn,
+            ) -> dict[str, Any]:
+                if _slug in {"gmail", "googlecalendar", "outlook"}:
+                    raw_res = _fn(cfg, account_id=acc_entry["id"], account_alias=acc_entry.get("alias"))
+                else:
+                    raw_res = _fn(cfg, account_id=acc_entry["id"])
+                return dict(raw_res) if isinstance(raw_res, dict) else {"status": "ok", "written": 0}
 
-        if len(active_accs) == 1:
-            acc = active_accs[0]
-            try:
-                res = _call_ingest(acc)
-                results[slug] = res
-                total_written += int(res.get("written", 0))
-            except Exception as exc:
-                results[slug] = {"status": "error", "error": str(exc), "written": 0}
-        else:
-            per_account: dict[str, Any] = {}
-            slug_written = 0
-            any_ok = False
-            for acc in active_accs:
-                aid = acc["id"]
+            if len(active_accs) == 1:
+                acc = active_accs[0]
                 try:
                     res = _call_ingest(acc)
-                    per_account[aid] = res
-                    slug_written += int(res.get("written", 0))
-                    if res.get("status") == "ok":
-                        any_ok = True
+                    results[slug] = res
+                    total_written += int(res.get("written", 0))
                 except Exception as exc:
-                    per_account[aid] = {"status": "error", "error": str(exc), "written": 0}
-            results[slug] = {
-                "status": "ok" if any_ok else "error",
-                "written": slug_written,
-                "accounts": per_account,
-            }
-            total_written += slug_written
+                    results[slug] = {"status": "error", "error": str(exc), "written": 0}
+            else:
+                per_account: dict[str, Any] = {}
+                slug_written = 0
+                any_ok = False
+                for acc in active_accs:
+                    aid = acc["id"]
+                    try:
+                        res = _call_ingest(acc)
+                        per_account[aid] = res
+                        slug_written += int(res.get("written", 0))
+                        if res.get("status") == "ok":
+                            any_ok = True
+                    except Exception as exc:
+                        per_account[aid] = {"status": "error", "error": str(exc), "written": 0}
+                results[slug] = {
+                    "status": "ok" if any_ok else "error",
+                    "written": slug_written,
+                    "accounts": per_account,
+                }
+                total_written += slug_written
 
-    return {"status": "ok", "written": total_written, "toolkits": results}
+        return {"status": "ok", "written": total_written, "toolkits": results}
 
 
 def _check_composio_account_status(

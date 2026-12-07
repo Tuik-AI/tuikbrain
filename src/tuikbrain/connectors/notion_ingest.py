@@ -10,7 +10,16 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 from tuikbrain.config import BrainConfig
-from tuikbrain.connectors.creds import load_cred, save_cred, set_cursor, write_vault_note
+from tuikbrain.connectors.creds import (
+    ingest_session,
+    load_cred,
+    mark_ingested,
+    save_cred,
+    set_cursor,
+    should_skip_ingested,
+    stable_content_fingerprint,
+    write_vault_note,
+)
 from tuikbrain.connectors.mcp_oauth import (
     build_mcp_oauth_provider,
     finish_mcp_oauth,
@@ -184,69 +193,105 @@ async def _pull_notion_mcp_pages(limit: int = 25) -> list[dict[str, Any]]:
 
 
 def ingest_notion(cfg: BrainConfig, *, limit: int = 25) -> dict[str, Any]:
-    if has_notion_oauth():
-        pages = asyncio.run(_pull_notion_mcp_pages(limit=limit))
+    with ingest_session(cfg):
+        if has_notion_oauth():
+            pages = asyncio.run(_pull_notion_mcp_pages(limit=limit))
+            written = 0
+            for p in pages:
+                pid = str(p.get("id") or "")
+                title = str(p.get("title") or "Notion Page")
+                url = str(p.get("url") or "")
+                md_body = str(p.get("content") or "").strip()
+                stem = slugify(f"{title[:48]}-{pid[:8] or written}")
+                fp = stable_content_fingerprint([title, url, md_body])
+                if pid and should_skip_ingested(
+                    cfg,
+                    source="notion",
+                    external_id=pid,
+                    content_fingerprint=fp,
+                    expected_rel_path=f"notes/notion/{stem}.md",
+                ):
+                    continue
+                fm = {
+                    "type": "note",
+                    "title": title,
+                    "source": "notion",
+                    "external_id": pid,
+                    "url": url,
+                }
+                body = f"# {title}\n\n- **URL:** {url}\n\n{md_body}\n" if url else f"# {title}\n\n{md_body}\n"
+                written_path = write_vault_note(cfg.vault_path, "notes/notion", stem, fm, body, cfg=cfg)
+                if pid:
+                    mark_ingested(
+                        cfg,
+                        source="notion",
+                        external_id=pid,
+                        page_slug=f"notes/notion/{stem}",
+                        content_fingerprint=fp,
+                    )
+                if written_path is not None:
+                    written += 1
+            set_cursor(cfg, "native:notion", {"count": written, "mode": "oauth_mcp"})
+            return {"status": "ok", "mode": "oauth_mcp", "written": written}
+
+        token = _get_notion_token()
+        if not token:
+            return {"status": "skipped", "reason": "Notion not connected", "written": 0}
+
+        headers = {
+            "Authorization": f"Bearer {token}",
+            "Notion-Version": NOTION_VERSION,
+            "Content-Type": "application/json",
+        }
         written = 0
-        for p in pages:
-            pid = str(p.get("id") or "")
-            title = str(p.get("title") or "Notion Page")
-            url = str(p.get("url") or "")
-            md_body = str(p.get("content") or "").strip()
-            stem = slugify(f"{title[:48]}-{pid[:8] or written}")
-            fm = {
-                "type": "note",
-                "title": title,
-                "source": "notion",
-                "external_id": pid,
-                "url": url,
-            }
-            body = f"# {title}\n\n- **URL:** {url}\n\n{md_body}\n" if url else f"# {title}\n\n{md_body}\n"
-            write_vault_note(cfg.vault_path, "notes/notion", stem, fm, body)
-            written += 1
-        set_cursor(cfg, "native:notion", {"count": written, "mode": "oauth_mcp"})
-        return {"status": "ok", "mode": "oauth_mcp", "written": written}
+        with httpx.Client(timeout=30.0, headers=headers) as client:
+            r = client.post(
+                f"{NOTION_API}/search",
+                json={
+                    "filter": {"value": "page", "property": "object"},
+                    "sort": {"direction": "descending", "timestamp": "last_edited_time"},
+                    "page_size": limit,
+                },
+            )
+            r.raise_for_status()
+            pages = r.json().get("results") or []
+            for p in pages:
+                pid = str(p.get("id") or "")
+                title = _extract_page_title(p)
+                url = str(p.get("url") or "")
+                edited = str(p.get("last_edited_time") or "")
+                stem = slugify(f"{title[:48]}-{pid[:8]}")
+                if pid and should_skip_ingested(
+                    cfg,
+                    source="notion",
+                    external_id=pid,
+                    remote_updated_at=edited,
+                    expected_rel_path=f"notes/notion/{stem}.md",
+                ):
+                    continue
+                blk = client.get(f"{NOTION_API}/blocks/{pid}/children", params={"page_size": 100})
+                blk.raise_for_status()
+                md_body = _render_blocks(blk.json().get("results") or [])
+                fm = {
+                    "type": "note",
+                    "title": title,
+                    "source": "notion",
+                    "updated": edited,
+                    "external_id": pid,
+                    "url": url,
+                }
+                body = f"# {title}\n\n- **URL:** {url}\n\n{md_body}\n"
+                written_path = write_vault_note(cfg.vault_path, "notes/notion", stem, fm, body, cfg=cfg)
+                if pid:
+                    mark_ingested(
+                        cfg,
+                        source="notion",
+                        external_id=pid,
+                        page_slug=f"notes/notion/{stem}",
+                        remote_updated_at=edited,
+                    )
+                if written_path is not None:
+                    written += 1
 
-    token = _get_notion_token()
-    if not token:
-        return {"status": "skipped", "reason": "Notion not connected", "written": 0}
-
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Notion-Version": NOTION_VERSION,
-        "Content-Type": "application/json",
-    }
-    written = 0
-    with httpx.Client(timeout=30.0, headers=headers) as client:
-        r = client.post(
-            f"{NOTION_API}/search",
-            json={
-                "filter": {"value": "page", "property": "object"},
-                "sort": {"direction": "descending", "timestamp": "last_edited_time"},
-                "page_size": limit,
-            },
-        )
-        r.raise_for_status()
-        pages = r.json().get("results") or []
-        for p in pages:
-            pid = str(p.get("id") or "")
-            title = _extract_page_title(p)
-            url = str(p.get("url") or "")
-            edited = str(p.get("last_edited_time") or "")
-            blk = client.get(f"{NOTION_API}/blocks/{pid}/children", params={"page_size": 100})
-            blk.raise_for_status()
-            md_body = _render_blocks(blk.json().get("results") or [])
-            stem = slugify(f"{title[:48]}-{pid[:8]}")
-            fm = {
-                "type": "note",
-                "title": title,
-                "source": "notion",
-                "updated": edited,
-                "external_id": pid,
-                "url": url,
-            }
-            body = f"# {title}\n\n- **URL:** {url}\n\n{md_body}\n"
-            write_vault_note(cfg.vault_path, "notes/notion", stem, fm, body)
-            written += 1
-
-    set_cursor(cfg, "native:notion", {"count": written})
-    return {"status": "ok", "written": written}
+        set_cursor(cfg, "native:notion", {"count": written})
+        return {"status": "ok", "written": written}

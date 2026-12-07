@@ -19,6 +19,7 @@ from tuikbrain.ai import (
     validate_local_media_path,
 )
 from tuikbrain.config import BrainConfig
+from tuikbrain.connectors.creds import clear_suppression, record_suppression
 from tuikbrain.db import get_conn
 from tuikbrain.indexer import (
     extract_title,
@@ -768,6 +769,13 @@ def remember(
         serialize_markdown(fm, f"# {title}\n\n{body}\n" if not body.startswith("#") else body + "\n"),
         encoding="utf-8",
     )
+    trash_ghost = _safe_vault_path(cfg.vault_path, Path(".trash") / f"{rel_slug}.md")
+    if trash_ghost.exists():
+        try:
+            trash_ghost.unlink()
+        except OSError:
+            pass
+    clear_suppression(cfg, slug=rel_slug, frontmatter=fm, content=body, page_type=resolved_type)
     stats = sync_single_file(cfg, dest, embed=embed, force=True)
     return {
         "slug": rel_slug,
@@ -936,8 +944,16 @@ def forget_page(
     trash_path = _safe_vault_path(cfg.vault_path, Path(".trash") / rel_path)
 
     version_id: int | None = None
+    merged_fm: dict[str, Any] = dict(row.get("frontmatter") or {})
+    file_body = row.get("content") or ""
     if src.exists() and src.suffix.lower() == ".md":
         raw = src.read_text(encoding="utf-8", errors="replace")
+        try:
+            parsed_fm, parsed_body = parse_markdown(raw)
+            merged_fm.update(parsed_fm)
+            file_body = parsed_body or file_body
+        except Exception:
+            pass
         version_id = snapshot_page_version(
             cfg,
             slug=row["slug"],
@@ -974,6 +990,15 @@ def forget_page(
             )
         conn.commit()
 
+    record_suppression(
+        cfg,
+        slug=row["slug"],
+        page_type=str(row.get("page_type") or ""),
+        frontmatter=merged_fm,
+        content=file_body,
+        reason=reason,
+    )
+
     return {
         "slug": row["slug"],
         "title": row["title"],
@@ -981,6 +1006,7 @@ def forget_page(
         "trash_path": str(trash_path) if trash_path.exists() else None,
         "version_id": version_id,
         "restorable": True,
+        "suppressed_reingest": True,
     }
 
 
@@ -1022,6 +1048,23 @@ def restore_page(cfg: BrainConfig, slug: str, *, embed: bool = True) -> dict[str
                 (row["slug"],),
             )
         conn.commit()
+
+    restored_fm = dict(row.get("frontmatter") or {})
+    restored_body = row.get("content") or ""
+    if dest.exists():
+        try:
+            pfm, pbody = parse_markdown(dest.read_text(encoding="utf-8", errors="replace"))
+            restored_fm.update(pfm)
+            restored_body = pbody or restored_body
+        except Exception:
+            pass
+    clear_suppression(
+        cfg,
+        slug=row["slug"],
+        frontmatter=restored_fm,
+        content=restored_body,
+        page_type=str(row.get("page_type") or ""),
+    )
 
     stats = sync_single_file(cfg, dest, embed=embed, force=True)
     return {
@@ -1094,6 +1137,16 @@ def page_history(
                 )
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(ver["raw_markdown"], encoding="utf-8")
+            trash_ghost = _safe_vault_path(cfg.vault_path, Path(".trash") / rel_path)
+            if trash_ghost.exists():
+                try:
+                    trash_ghost.unlink()
+                except OSError:
+                    pass
+            try:
+                rev_fm, rev_body = parse_markdown(ver["raw_markdown"])
+            except Exception:
+                rev_fm, rev_body = {}, ""
             with conn.cursor() as cur:
                 cur.execute(
                     "UPDATE pages SET deleted_at = NULL WHERE slug = %s",
@@ -1104,6 +1157,13 @@ def page_history(
                     (ver["id"],),
                 )
             conn.commit()
+            clear_suppression(
+                cfg,
+                slug=resolved_slug,
+                frontmatter=rev_fm,
+                content=rev_body,
+                page_type=str((row["page_type"] if row else ver["page_type"]) or ""),
+            )
             stats = sync_single_file(cfg, dest, embed=embed, force=True)
             return {
                 "slug": resolved_slug,

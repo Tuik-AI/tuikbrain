@@ -13,7 +13,7 @@ from tuikbrain.connectors.composio_ingest import (
     ingest_composio,
     list_composio_accounts,
 )
-from tuikbrain.connectors.creds import load_cred, set_cursor
+from tuikbrain.connectors.creds import ingest_session, load_cred, set_cursor
 from tuikbrain.connectors.fireflies_ingest import _get_fireflies_key, has_fireflies_oauth, ingest_fireflies
 from tuikbrain.connectors.google_ingest import ingest_google
 from tuikbrain.connectors.granola_ingest import _get_granola_key, has_granola_oauth, ingest_granola
@@ -75,17 +75,18 @@ def _record_ingest_status(cfg: BrainConfig, native_res: dict[str, Any]) -> None:
 
 def run_ingest(cfg: BrainConfig, *, embed: bool = True, force: bool = False) -> dict[str, Any]:
     native_res: dict[str, Any] = {}
-    for name, fn in (
-        ("composio", ingest_composio),
-        ("google", ingest_google),
-        ("fireflies", ingest_fireflies),
-        ("notion", ingest_notion),
-        ("granola", ingest_granola),
-    ):
-        try:
-            native_res[name] = fn(cfg)
-        except Exception as exc:
-            native_res[name] = {"status": "error", "error": str(exc)}
+    with ingest_session(cfg):
+        for name, fn in (
+            ("composio", ingest_composio),
+            ("google", ingest_google),
+            ("fireflies", ingest_fireflies),
+            ("notion", ingest_notion),
+            ("granola", ingest_granola),
+        ):
+            try:
+                native_res[name] = fn(cfg)
+            except Exception as exc:
+                native_res[name] = {"status": "error", "error": str(exc)}
 
     sync_res = sync_vault(cfg, embed=embed, force=force)
     _record_ingest_status(cfg, native_res)
