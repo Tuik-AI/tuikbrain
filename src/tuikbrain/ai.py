@@ -28,6 +28,19 @@ _MAX_LOCAL_IMAGE_BYTES = 25 * 1024 * 1024
 _MAX_REMOTE_IMAGE_BYTES = 15 * 1024 * 1024
 _MAX_REMOTE_REDIRECTS = 3
 _CGNAT_NET = ipaddress.ip_network("100.64.0.0/10")
+_FALLBACK_STATUS_CODES = frozenset({404, 429, 500, 502, 503, 504})
+
+
+def _is_truncated_empty_completion(body: dict[str, Any]) -> bool:
+    """Return True when a reasoning model exhausted max_tokens before emitting text or citations."""
+    choices = body.get("choices") or []
+    if not choices or not isinstance(choices[0], dict):
+        return False
+    choice = choices[0]
+    msg = choice.get("message") or {}
+    content = str(msg.get("content") or "").strip()
+    annotations = msg.get("annotations") or []
+    return choice.get("finish_reason") == "length" and not content and not annotations
 
 
 def _is_denied_local_path(resolved: Path) -> bool:
@@ -424,6 +437,71 @@ class OpenRouterClient:
             logger.debug("OpenRouter rerank fallback due to error: %s", exc)
         return [(i, 0.0) for i in range(min(top_n, len(documents)))], False
 
+    def _post_chat_payload(
+        self,
+        payload: dict[str, Any],
+        *,
+        timeout: float,
+    ) -> httpx.Response:
+        req_payload = dict(payload)
+        resp = self._post_with_retry(
+            "/chat/completions",
+            headers=self._headers(),
+            json_body=req_payload,
+            timeout=timeout,
+        )
+        if resp.status_code == 400 and "reasoning" in req_payload:
+            req_payload.pop("reasoning", None)
+            resp = self._post_with_retry(
+                "/chat/completions",
+                headers=self._headers(),
+                json_body=req_payload,
+                timeout=timeout,
+            )
+        return resp
+
+    def _chat_completion_with_fallback(
+        self,
+        payload: dict[str, Any],
+        *,
+        fallback_model: str = "",
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        primary_model = str(payload.get("model") or "")
+        can_fallback = bool(fallback_model and fallback_model != primary_model)
+        fallback_reason: str | None = None
+        resp: httpx.Response | None = None
+
+        try:
+            resp = self._post_chat_payload(payload, timeout=timeout)
+        except (httpx.TimeoutException, httpx.TransportError) as exc:
+            if not can_fallback:
+                raise
+            fallback_reason = type(exc).__name__
+
+        if resp is not None:
+            if resp.status_code in _FALLBACK_STATUS_CODES and can_fallback:
+                fallback_reason = f"HTTP {resp.status_code}"
+            else:
+                resp.raise_for_status()
+                body: dict[str, Any] = resp.json()
+                if can_fallback and _is_truncated_empty_completion(body):
+                    fallback_reason = "empty length-truncated output"
+                else:
+                    return body
+
+        logger.warning(
+            "OpenRouter model %s failed (%s); falling back to %s",
+            primary_model,
+            fallback_reason,
+            fallback_model,
+        )
+        fb_payload = {**payload, "model": fallback_model}
+        fb_resp = self._post_chat_payload(fb_payload, timeout=timeout)
+        fb_resp.raise_for_status()
+        result: dict[str, Any] = fb_resp.json()
+        return result
+
     def chat(
         self,
         messages: list[dict[str, Any]],
@@ -432,12 +510,14 @@ class OpenRouterClient:
         max_tokens: int = 4000,
         reasoning_effort: str | None = None,
     ) -> str:
+        fallback_model = ""
         if role == "enrich":
             model = self.cfg.models.enrich
         elif role == "vision":
             model = self.cfg.models.vision
         else:
             model = self.cfg.models.query
+            fallback_model = self.cfg.models.query_fallback
         payload: dict[str, Any] = {
             "model": model,
             "messages": messages,
@@ -446,14 +526,11 @@ class OpenRouterClient:
         }
         if reasoning_effort:
             payload["reasoning"] = {"effort": reasoning_effort}
-        resp = self._post_with_retry(
-            "/chat/completions",
-            headers=self._headers(),
-            json_body=payload,
+        body = self._chat_completion_with_fallback(
+            payload,
+            fallback_model=fallback_model,
             timeout=120.0,
         )
-        resp.raise_for_status()
-        body = resp.json()
         return str(body["choices"][0]["message"]["content"] or "")
 
     def describe_image(self, image_path: str | Path) -> str:
@@ -509,25 +586,14 @@ class OpenRouterClient:
                 {"role": "user", "content": query},
             ],
             "temperature": 0.1,
-            "max_tokens": max(max_tokens, 1500),
-            "reasoning": {"effort": "none"},
+            "max_tokens": max(max_tokens, 2000),
+            "reasoning": {"effort": "low"},
         }
-        resp = self._post_with_retry(
-            "/chat/completions",
-            headers=self._headers(),
-            json_body=payload,
+        body = self._chat_completion_with_fallback(
+            payload,
+            fallback_model=self.cfg.models.query_fallback,
             timeout=60.0,
         )
-        if resp.status_code == 400:
-            payload.pop("reasoning", None)
-            resp = self._post_with_retry(
-                "/chat/completions",
-                headers=self._headers(),
-                json_body=payload,
-                timeout=60.0,
-            )
-        resp.raise_for_status()
-        body = resp.json()
         msg = (body.get("choices") or [{}])[0].get("message") or {}
         annotations = msg.get("annotations") or []
         citations: list[dict[str, str]] = []

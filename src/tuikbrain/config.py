@@ -67,7 +67,8 @@ def load_env() -> None:
 class ModelsConfig:
     embedding: str = "google/gemini-embedding-2"
     embedding_dims: int = 1536
-    query: str = "deepseek/deepseek-v4.1-flash-1017"
+    query: str = "meta/muse-ember-1.1:free"
+    query_fallback: str = "deepseek/deepseek-v4.1-flash-1017"
     vision: str = "google/gemini-4-hydrogen"
     enrich: str = "google/gemini-4-hydrogen"
     rerank: str = "cohere/rerank-v3.5"
@@ -141,10 +142,13 @@ def load_config() -> BrainConfig:
     m = raw.get("models") or {}
     if isinstance(m, dict):
         enrich_model = str(m.get("enrich", cfg.models.enrich))
+        raw_qfb = m.get("query_fallback", cfg.models.query_fallback)
+        query_fallback = "" if raw_qfb is None else str(raw_qfb).strip()
         cfg.models = ModelsConfig(
             embedding=str(m.get("embedding", cfg.models.embedding)),
             embedding_dims=int(m.get("embedding_dims", cfg.models.embedding_dims)),
             query=str(m.get("query", cfg.models.query)),
+            query_fallback=query_fallback,
             vision=str(m.get("vision", enrich_model)),
             enrich=enrich_model,
             rerank=str(m.get("rerank", cfg.models.rerank)),
@@ -168,6 +172,7 @@ def save_config(cfg: BrainConfig) -> Path:
             "embedding": cfg.models.embedding,
             "embedding_dims": cfg.models.embedding_dims,
             "query": cfg.models.query,
+            "query_fallback": cfg.models.query_fallback,
             "vision": cfg.models.vision,
             "enrich": cfg.models.enrich,
             "rerank": cfg.models.rerank,
