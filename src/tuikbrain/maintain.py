@@ -35,7 +35,7 @@ def _toolkit_account_snapshot(tk_res: dict[str, Any], now_iso: str) -> dict[str,
         acc_errs = [
             str(ares.get("error") or "sync failed")
             for ares in accounts.values()
-            if isinstance(ares, dict) and str(ares.get("status") or "").lower() == "error"
+            if isinstance(ares, dict) and str(ares.get("status") or "").lower() in {"error", "partial_error"}
         ]
         if acc_errs:
             tk_err = "; ".join(acc_errs)
@@ -83,6 +83,14 @@ def run_ingest(cfg: BrainConfig, *, embed: bool = True, force: bool = False) -> 
             ("notion", ingest_notion),
             ("granola", ingest_granola),
         ):
+            comp_toolkits = (native_res.get("composio") or {}).get("toolkits") or {}
+            if (
+                (name == "granola" and "granola_mcp" in comp_toolkits and not _get_granola_key())
+                or (name == "fireflies" and "fireflies" in comp_toolkits and not _get_fireflies_key())
+                or (name == "notion" and "notion" in comp_toolkits and not _get_notion_token())
+            ):
+                native_res[name] = {"status": "skipped", "reason": "Handled by Composio", "written": 0}
+                continue
             try:
                 native_res[name] = fn(cfg)
             except Exception as exc:
@@ -155,7 +163,14 @@ def run_doctor(cfg: BrainConfig, *, check_remote: bool = False) -> dict[str, Any
                     (SELECT COUNT(*) FROM chunks WHERE modality = 'image' AND embedding IS NOT NULL) AS embedded_images,
                     (SELECT COUNT(*) FROM edges) AS edges,
                     (SELECT COUNT(*) FROM page_versions) AS page_versions,
-                    (SELECT COUNT(*) FROM open_loops WHERE status = 'open') AS open_loops,
+                    (
+                        SELECT COUNT(*) FROM open_loops ol
+                        WHERE ol.status = 'open'
+                          AND NOT EXISTS (
+                              SELECT 1 FROM pages p
+                              WHERE p.slug = ol.source_slug AND p.deleted_at IS NOT NULL
+                          )
+                    ) AS open_loops,
                     (SELECT COUNT(*) FROM raw_records) AS raw_records
                 """
             ).fetchone()
@@ -266,8 +281,16 @@ def build_connected_sources_status(comp_accounts: dict[str, dict[str, Any]]) -> 
         "slack": bool((comp_accounts.get("slack") or {}).get("active")),
         "hubspot": bool((comp_accounts.get("hubspot") or {}).get("active")),
         "clickup": bool((comp_accounts.get("clickup") or {}).get("active")),
-        "granola": bool((comp_accounts.get("granola_mcp") or {}).get("active") or _get_granola_key() or has_granola_oauth()),
-        "fireflies": bool((comp_accounts.get("fireflies") or {}).get("active") or _get_fireflies_key() or has_fireflies_oauth()),
+        "granola": bool(
+            (comp_accounts.get("granola_mcp") or {}).get("active")
+            or _get_granola_key()
+            or has_granola_oauth()
+        ),
+        "fireflies": bool(
+            (comp_accounts.get("fireflies") or {}).get("active")
+            or _get_fireflies_key()
+            or has_fireflies_oauth()
+        ),
     }
 
 
@@ -308,7 +331,7 @@ def _fetch_digest_rows(
         ).fetchall()
         for r in rows:
             fm = r.get("frontmatter") or {}
-            source = str(fm.get("source") or "vault").lower()
+            source = str(fm.get("source") or fm.get("origin") or "vault").lower()
             recent_pages.append(
                 {
                     "title": r["title"],
@@ -334,14 +357,18 @@ def _fetch_digest_rows(
 
         lrows = conn.execute(
             """
-            SELECT id, title, owner, counterparty, due_date,
-                   (NULLIF(due_date, '') IS NOT NULL AND due_date <= CURRENT_DATE::text) AS due_or_overdue
-            FROM open_loops
-            WHERE status = 'open'
+            SELECT ol.id, ol.title, ol.owner, ol.counterparty, ol.due_date,
+                   (NULLIF(ol.due_date, '') IS NOT NULL AND ol.due_date <= CURRENT_DATE::text) AS due_or_overdue
+            FROM open_loops ol
+            WHERE ol.status = 'open'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pages p
+                  WHERE p.slug = ol.source_slug AND p.deleted_at IS NOT NULL
+              )
             ORDER BY
-                CASE WHEN NULLIF(due_date, '') IS NOT NULL AND due_date <= CURRENT_DATE::text THEN 0 ELSE 1 END,
-                NULLIF(due_date, '') ASC NULLS LAST,
-                created_at DESC
+                CASE WHEN NULLIF(ol.due_date, '') IS NOT NULL AND ol.due_date <= CURRENT_DATE::text THEN 0 ELSE 1 END,
+                NULLIF(ol.due_date, '') ASC NULLS LAST,
+                ol.created_at DESC
             LIMIT 12
             """
         ).fetchall()
@@ -405,10 +432,14 @@ def _format_digest_markdown(
         lines.append("\n✅ *Open Follow-Ups:* All caught up — no open follow-ups.")
 
     if connected_names:
-        lines.append(f"\n🔗 *Connected Sources:* {', '.join(connected_names)} • {total_pages} total items in your brain")
+        lines.append(
+            f"\n🔗 *Connected Sources:* {', '.join(connected_names)} • "
+            f"{total_pages} total items in your brain"
+        )
     else:
         lines.append(
-            f"\n🔗 *Connected Sources:* None yet ({total_pages} items saved) — use /connect anytime to link Granola, Notion, Fireflies, or Google."
+            f"\n🔗 *Connected Sources:* None yet ({total_pages} items saved) — "
+            "use /connect anytime to link Granola, Notion, Fireflies, or Google."
         )
     return "\n".join(lines)
 

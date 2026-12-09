@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import os
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -155,10 +156,8 @@ def load_config() -> BrainConfig:
 
 def save_config(cfg: BrainConfig) -> Path:
     APP_DIR.mkdir(parents=True, exist_ok=True)
-    try:
+    with contextlib.suppress(OSError):
         APP_DIR.chmod(0o700)
-    except OSError:
-        pass
     data = {
         "vault_path": str(cfg.vault_path),
         "schema_path": str(cfg.schema_path),

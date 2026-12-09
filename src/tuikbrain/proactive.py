@@ -181,7 +181,8 @@ def _collect_saved_meeting_events(
             continue
         try:
             meeting_dt = datetime.fromisoformat(d_str.replace("Z", "+00:00")).astimezone(UTC)
-        except Exception:
+        except Exception as exc:
+            logger.debug("Skipping saved meeting %s with invalid date %r: %s", sm.get("slug"), d_str, exc)
             continue
         if not (win_start <= meeting_dt <= win_end):
             continue
@@ -345,6 +346,10 @@ def _match_event_entities(
     return matched
 
 
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
 def _collect_meeting_context(
     conn: Any,
     ev_summary: str,
@@ -358,6 +363,7 @@ def _collect_meeting_context(
     for term in dict.fromkeys(search_terms):
         if len(term) < 3:
             continue
+        like_pat = f"%{_escape_like(term)}%"
         prows = conn.execute(
             """
             SELECT title, page_type, updated_at
@@ -365,11 +371,11 @@ def _collect_meeting_context(
             WHERE deleted_at IS NULL
               AND page_type IN ('meeting', 'note')
               AND title != %s
-              AND (title ILIKE %s OR content ILIKE %s)
+              AND (title ILIKE %s ESCAPE '\\' OR content ILIKE %s ESCAPE '\\')
             ORDER BY updated_at DESC
             LIMIT 2
             """,
-            (ev_summary, f"%{term}%", f"%{term}%"),
+            (ev_summary, like_pat, like_pat),
         ).fetchall()
         for pr in prows:
             if pr["title"] not in seen_notes:
@@ -378,13 +384,17 @@ def _collect_meeting_context(
 
         lrows = conn.execute(
             """
-            SELECT title, owner, counterparty, due_date
-            FROM open_loops
-            WHERE status = 'open'
-              AND (counterparty ILIKE %s OR title ILIKE %s)
+            SELECT ol.title, ol.owner, ol.counterparty, ol.due_date
+            FROM open_loops ol
+            WHERE ol.status = 'open'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pages p
+                  WHERE p.slug = ol.source_slug AND p.deleted_at IS NOT NULL
+              )
+              AND (ol.counterparty ILIKE %s ESCAPE '\\' OR ol.title ILIKE %s ESCAPE '\\')
             LIMIT 4
             """,
-            (f"%{term}%", f"%{term}%"),
+            (like_pat, like_pat),
         ).fetchall()
         for lr in lrows:
             if lr["title"] not in seen_promises:
@@ -526,7 +536,10 @@ def _check_composio_health(ingest_status: dict[str, Any], *, cfg: BrainConfig | 
                 "configured": True,
                 "ok": False,
                 "transient": True,
-                "reason": "couldn't verify your app sign-ins right now (temporary check error — will retry automatically)",
+                "reason": (
+                    "couldn't verify your app sign-ins right now "
+                    "(temporary check error — will retry automatically)"
+                ),
             }
         )
     return out
@@ -619,8 +632,10 @@ def _check_native_connectors_health(
     ingest_status: dict[str, Any],
     *,
     cfg: BrainConfig | None = None,
+    composio_toolkits: set[str] | None = None,
 ) -> list[dict[str, Any]]:
     results: list[dict[str, Any]] = []
+    managed = composio_toolkits or set()
 
     if load_cred("google"):
         results.append(
@@ -647,7 +662,7 @@ def _check_native_connectors_health(
                 cfg=cfg,
             )
         )
-    elif has_notion_oauth():
+    elif has_notion_oauth() and "notion" not in managed:
         results.append(_check_oauth_cred_health("Notion", "notion_mcp_oauth", "notion", ingest_status, cfg=cfg))
 
     if ff_key := _get_fireflies_key():
@@ -662,8 +677,10 @@ def _check_native_connectors_health(
                 cfg=cfg,
             )
         )
-    elif has_fireflies_oauth():
-        results.append(_check_oauth_cred_health("Fireflies", "fireflies_mcp_oauth", "fireflies", ingest_status, cfg=cfg))
+    elif has_fireflies_oauth() and "fireflies" not in managed:
+        results.append(
+            _check_oauth_cred_health("Fireflies", "fireflies_mcp_oauth", "fireflies", ingest_status, cfg=cfg)
+        )
 
     if gr_key := _get_granola_key():
         results.append(
@@ -677,7 +694,7 @@ def _check_native_connectors_health(
                 cfg=cfg,
             )
         )
-    elif has_granola_oauth():
+    elif has_granola_oauth() and "granola_mcp" not in managed:
         results.append(_check_oauth_cred_health("Granola", "granola_mcp_oauth", "granola", ingest_status, cfg=cfg))
 
     return results
@@ -787,11 +804,13 @@ def _format_connection_summary(
             lines.append("\nTap /connect if you need to sign in again, or /sync to retry.")
         elif has_paste_links and has_auto_links:
             lines.append(
-                "\nGoogle/Outlook/Slack links activate automatically; for Granola/Fireflies, copy the `127.0.0.1` redirect URL after approving and paste it back here (or send an API key)."
+                "\nGoogle/Outlook/Slack links activate automatically; for Granola/Fireflies, "
+                "copy the `127.0.0.1` redirect URL after approving and paste it back here (or send an API key)."
             )
         elif has_paste_links:
             lines.append(
-                "\nAfter approving access in your browser, copy the `127.0.0.1` redirect URL from your address bar and paste it back here (or send an API key instead)."
+                "\nAfter approving access in your browser, copy the `127.0.0.1` redirect URL "
+                "from your address bar and paste it back here (or send an API key instead)."
             )
         elif needs_reconnect:
             lines.append("\nOnce you sign in, everything will sync automatically (or tap /sync anytime).")
@@ -799,7 +818,10 @@ def _format_connection_summary(
     if alert_only:
         return ""
     if not results:
-        return "🔗 *App Connections:* No external apps connected yet. Use /connect anytime to link Gmail, Google Calendar, Outlook, Granola, Notion, or Fireflies."
+        return (
+            "🔗 *App Connections:* No external apps connected yet. "
+            "Use /connect anytime to link Gmail, Google Calendar, Outlook, Granola, Notion, or Fireflies."
+        )
     ok_names = ", ".join(r["provider"] for r in results)
     return f"✅ *App Connections Healthy:* {ok_names} all syncing normally."
 
@@ -809,8 +831,14 @@ def check_connection_health(
     *,
     alert_only: bool = False,
     cooldown_hours: int = 24,
-    include_reconnect_links: bool = True,
+    generate_reconnect_links: bool = False,
+    include_reconnect_links: bool | None = None,
 ) -> dict[str, Any]:
+    want_reconnect_links = (
+        bool(generate_reconnect_links)
+        if include_reconnect_links is None
+        else bool(include_reconnect_links or generate_reconnect_links)
+    )
     try:
         ingest_status, _ = get_cursor(cfg, "ingest:last_status")
     except Exception:
@@ -820,8 +848,14 @@ def check_connection_health(
 
     results: list[dict[str, Any]] = []
     results.extend(_check_openrouter_health(cfg))
-    results.extend(_check_composio_health(ingest_status, cfg=cfg))
-    results.extend(_check_native_connectors_health(ingest_status, cfg=cfg))
+    comp_results = _check_composio_health(ingest_status, cfg=cfg)
+    results.extend(comp_results)
+    composio_toolkits = {
+        str(r.get("toolkit") or "").strip().lower()
+        for r in comp_results
+        if r.get("toolkit") and not r.get("transient")
+    }
+    results.extend(_check_native_connectors_health(ingest_status, cfg=cfg, composio_toolkits=composio_toolkits))
 
     broken = [r for r in results if not r["ok"]]
     cursor_data, _ = get_cursor(cfg, "proactive:conn_alerts")
@@ -838,9 +872,11 @@ def check_connection_health(
 
     to_alert: list[dict[str, Any]] = []
     for b in broken:
+        if alert_only and b.get("transient"):
+            continue
         prev = last_alerted.get(b["provider"], 0)
         if not alert_only or (now_ts - prev >= cooldown_s):
-            if include_reconnect_links and not b.get("reconnect_url"):
+            if want_reconnect_links and not b.get("reconnect_url"):
                 url = _build_reconnect_url(b)
                 if url:
                     b["reconnect_url"] = url
@@ -862,34 +898,41 @@ def check_connection_health(
 # ---------------------------------------------------------------------------
 # Cron #4: "Slipping Through the Cracks" Nudge (conditional — silent if none)
 # ---------------------------------------------------------------------------
-def run_slipping_nudges(
+def _fetch_slipping_items(
     cfg: BrainConfig,
     *,
-    waiting_days: int = 7,
-    cold_days: int = 30,
-    alert_only: bool = False,
-) -> dict[str, Any]:
+    waiting_days: int,
+    cold_days: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
     with get_conn(cfg) as conn:
         overdue_loops = conn.execute(
             """
-            SELECT id, title, owner, counterparty, due_date
-            FROM open_loops
-            WHERE status = 'open'
-              AND NULLIF(due_date, '') IS NOT NULL
-              AND due_date < CURRENT_DATE::text
-            ORDER BY due_date ASC
+            SELECT ol.id, ol.title, ol.owner, ol.counterparty, ol.due_date
+            FROM open_loops ol
+            WHERE ol.status = 'open'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pages p
+                  WHERE p.slug = ol.source_slug AND p.deleted_at IS NOT NULL
+              )
+              AND NULLIF(ol.due_date, '') IS NOT NULL
+              AND ol.due_date < CURRENT_DATE::text
+            ORDER BY ol.due_date ASC
             LIMIT 6
             """
         ).fetchall()
 
         waiting_loops = conn.execute(
             """
-            SELECT id, title, counterparty, created_at
-            FROM open_loops
-            WHERE status = 'open'
-              AND owner = 'them'
-              AND created_at <= NOW() - (%s * INTERVAL '1 day')
-            ORDER BY created_at ASC
+            SELECT ol.id, ol.title, ol.counterparty, ol.created_at
+            FROM open_loops ol
+            WHERE ol.status = 'open'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pages p
+                  WHERE p.slug = ol.source_slug AND p.deleted_at IS NOT NULL
+              )
+              AND ol.owner = 'them'
+              AND ol.created_at <= NOW() - (%s * INTERVAL '1 day')
+            ORDER BY ol.created_at ASC
             LIMIT 6
             """,
             (max(1, waiting_days),),
@@ -897,7 +940,7 @@ def run_slipping_nudges(
 
         cold_threads = conn.execute(
             """
-            SELECT p.title, p.page_type, p.updated_at,
+            SELECT p.slug, p.title, p.page_type, p.updated_at,
                    COUNT(e.id) AS conn_count
             FROM pages p
             JOIN edges e ON (e.source_slug = p.slug OR e.target_slug = p.slug)
@@ -914,22 +957,71 @@ def run_slipping_nudges(
                   WHERE p2.deleted_at IS NULL
                     AND p2.updated_at > NOW() - (%s * INTERVAL '1 day')
               )
-            GROUP BY p.id, p.title, p.page_type, p.updated_at
+            GROUP BY p.id, p.slug, p.title, p.page_type, p.updated_at
             ORDER BY conn_count DESC, p.updated_at ASC
             LIMIT 6
             """,
             (max(7, cold_days), max(7, cold_days)),
         ).fetchall()
+    return list(overdue_loops), list(waiting_loops), list(cold_threads)
 
-    has_items = bool(overdue_loops or waiting_loops or cold_threads)
-    if not has_items:
-        return {
-            "overdue_count": 0,
-            "waiting_on_them_count": 0,
-            "cold_threads_count": 0,
-            "summary_markdown": "" if alert_only else "✅ Nothing slipping through the cracks right now!",
-        }
 
+def _nudge_item_key(prefix: str, item: dict[str, Any], id_field: str) -> str:
+    return f"{prefix}:{item.get(id_field) or item['title']}"
+
+
+def _apply_slipping_nudge_cooldown(
+    cfg: BrainConfig,
+    overdue_loops: list[dict[str, Any]],
+    waiting_loops: list[dict[str, Any]],
+    cold_threads: list[dict[str, Any]],
+    *,
+    cooldown_hours: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    now_ts = int(time.time())
+    cooldown_s = max(1, cooldown_hours) * 3600
+    try:
+        cursor_data, _ = get_cursor(cfg, "proactive:slipping_nudges")
+    except Exception:
+        cursor_data = {}
+    max_age_s = max(cooldown_s * 2, 14 * 86400)
+    nudged_at: dict[str, int] = {
+        str(k): int(v)
+        for k, v in (cursor_data.get("nudged_at") or {}).items()
+        if now_ts - int(v) < max_age_s
+    }
+
+    buckets = (
+        ("overdue", "id", overdue_loops),
+        ("waiting", "id", waiting_loops),
+        ("cold", "slug", cold_threads),
+    )
+    filtered: list[list[dict[str, Any]]] = []
+    for prefix, id_field, items in buckets:
+        kept = [
+            it
+            for it in items
+            if now_ts - nudged_at.get(_nudge_item_key(prefix, it, id_field), 0) >= cooldown_s
+        ]
+        filtered.append(kept)
+
+    if any(filtered):
+        for (prefix, id_field, _), kept in zip(buckets, filtered, strict=True):
+            for it in kept:
+                nudged_at[_nudge_item_key(prefix, it, id_field)] = now_ts
+        set_cursor(cfg, "proactive:slipping_nudges", {"nudged_at": nudged_at})
+
+    return filtered[0], filtered[1], filtered[2]
+
+
+def _format_slipping_nudges_markdown(
+    overdue_loops: list[dict[str, Any]],
+    waiting_loops: list[dict[str, Any]],
+    cold_threads: list[dict[str, Any]],
+    *,
+    waiting_days: int,
+    cold_days: int,
+) -> str:
     lines = ["🤝 *Threads Worth a Quick Check-In*"]
     if overdue_loops:
         lines.append(f"\n⏰ *Past-Due Follow-Ups ({len(overdue_loops)}):*")
@@ -950,11 +1042,48 @@ def run_slipping_nudges(
             lines.append(f"• *{ct['title']}* ({cat})")
 
     lines.append("\nReply naturally to mark any follow-up done or draft a check-in.")
+    return "\n".join(lines)
+
+
+def run_slipping_nudges(
+    cfg: BrainConfig,
+    *,
+    waiting_days: int = 7,
+    cold_days: int = 30,
+    alert_only: bool = False,
+    cooldown_hours: int = 72,
+) -> dict[str, Any]:
+    overdue_loops, waiting_loops, cold_threads = _fetch_slipping_items(
+        cfg, waiting_days=waiting_days, cold_days=cold_days
+    )
+    if alert_only:
+        overdue_loops, waiting_loops, cold_threads = _apply_slipping_nudge_cooldown(
+            cfg,
+            overdue_loops,
+            waiting_loops,
+            cold_threads,
+            cooldown_hours=cooldown_hours,
+        )
+
+    if not (overdue_loops or waiting_loops or cold_threads):
+        return {
+            "overdue_count": 0,
+            "waiting_on_them_count": 0,
+            "cold_threads_count": 0,
+            "summary_markdown": "" if alert_only else "✅ Nothing slipping through the cracks right now!",
+        }
+
     return {
         "overdue_count": len(overdue_loops),
         "waiting_on_them_count": len(waiting_loops),
         "cold_threads_count": len(cold_threads),
-        "summary_markdown": "\n".join(lines),
+        "summary_markdown": _format_slipping_nudges_markdown(
+            overdue_loops,
+            waiting_loops,
+            cold_threads,
+            waiting_days=waiting_days,
+            cold_days=cold_days,
+        ),
     }
 
 
@@ -990,26 +1119,42 @@ def _fetch_weekly_review_data(
         done_loops_row = conn.execute(
             """
             SELECT COUNT(*) AS cnt
-            FROM open_loops
-            WHERE status = 'done'
-              AND updated_at >= NOW() - (%s * INTERVAL '1 day')
+            FROM open_loops ol
+            WHERE ol.status = 'done'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pages p
+                  WHERE p.slug = ol.source_slug AND p.deleted_at IS NOT NULL
+              )
+              AND ol.updated_at >= NOW() - (%s * INTERVAL '1 day')
             """,
             (days,),
         ).fetchone()
         done_this_week = int((done_loops_row or {}).get("cnt", 0))
 
         open_loops_row = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM open_loops WHERE status = 'open'"
+            """
+            SELECT COUNT(*) AS cnt
+            FROM open_loops ol
+            WHERE ol.status = 'open'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pages p
+                  WHERE p.slug = ol.source_slug AND p.deleted_at IS NOT NULL
+              )
+            """
         ).fetchone()
         open_total = int((open_loops_row or {}).get("cnt", 0))
 
         stale_loops = conn.execute(
             """
-            SELECT id, title, counterparty, created_at
-            FROM open_loops
-            WHERE status = 'open'
-              AND created_at <= NOW() - (%s * INTERVAL '1 day')
-            ORDER BY created_at ASC
+            SELECT ol.id, ol.title, ol.counterparty, ol.created_at
+            FROM open_loops ol
+            WHERE ol.status = 'open'
+              AND NOT EXISTS (
+                  SELECT 1 FROM pages p
+                  WHERE p.slug = ol.source_slug AND p.deleted_at IS NOT NULL
+              )
+              AND ol.created_at <= NOW() - (%s * INTERVAL '1 day')
+            ORDER BY ol.created_at ASC
             LIMIT 5
             """,
             (max(7, stale_loop_days),),
@@ -1051,7 +1196,8 @@ def _build_weekly_hygiene_bullets(
     hygiene_bullets: list[str] = []
     for d in duplicates[:4]:
         hygiene_bullets.append(
-            f"• *Possible duplicate:* *{d['first']}* & *{d['second']}* ({d['reason']}) — ask me if you'd like to merge them."
+            f"• *Possible duplicate:* *{d['first']}* & *{d['second']}* "
+            f"({d['reason']}) — ask me if you'd like to merge them."
         )
     for sl in stale_loops[:3]:
         who = f" ({sl['counterparty']})" if sl.get("counterparty") else ""
@@ -1060,7 +1206,8 @@ def _build_weekly_hygiene_bullets(
         )
     if unresearched_contacts > 0:
         hygiene_bullets.append(
-            f"• *{unresearched_contacts} contact(s)/compan(ies)* haven't been researched yet (they'll enrich automatically overnight, or ask me to research anyone now)."
+            f"• *{unresearched_contacts} contact(s)/compan(ies)* haven't been researched yet "
+            "(they'll enrich automatically overnight, or ask me to research anyone now)."
         )
     if total_entities >= 5 and unlinked_notes > 0:
         hygiene_bullets.append(
@@ -1071,7 +1218,10 @@ def _build_weekly_hygiene_bullets(
             if not p["ok"]:
                 url = str(p.get("reconnect_url") or "").strip()
                 if url and _is_paste_reconnect_provider(p):
-                    link_part = f" → [Tap here to sign in]({url}) *(then copy the `127.0.0.1` redirect URL back here, or send an API key)*"
+                    link_part = (
+                        f" → [Tap here to sign in]({url}) "
+                        "*(then copy the `127.0.0.1` redirect URL back here, or send an API key)*"
+                    )
                 elif url:
                     link_part = f" → [Tap here to sign in]({url})"
                 else:
@@ -1085,6 +1235,7 @@ def run_weekly_review(
     *,
     days: int = 7,
     stale_loop_days: int = 14,
+    generate_reconnect_links: bool = False,
 ) -> dict[str, Any]:
     days = max(1, int(days))
     data = _fetch_weekly_review_data(cfg, days=days, stale_loop_days=stale_loop_days)
@@ -1106,7 +1257,11 @@ def run_weekly_review(
         for r in all_entities
         if r["page_type"] in ("person", "company") and r.get("last_enriched_at") is None
     )
-    conn_health = check_connection_health(cfg, alert_only=False)
+    conn_health = check_connection_health(
+        cfg,
+        alert_only=False,
+        generate_reconnect_links=generate_reconnect_links,
+    )
 
     apps_total = int(conn_health.get("checked_count", 0))
     apps_broken = int(conn_health.get("broken_count", 0))

@@ -66,7 +66,8 @@ def _structure_voice_transcript(
                     "role": "system",
                     "content": (
                         "Turn a spoken voice memo transcript into clean JSON for a personal second brain. "
-                        f"Allowed `category` values: {allowed_cats}. Default to 'note' (or 'meeting' if it's a call recap, 'idea' if brainstorming). "
+                        f"Allowed `category` values: {allowed_cats}. "
+                        "Default to 'note' (or 'meeting' if it's a call recap, 'idea' if brainstorming). "
                         "Return STRICT JSON with keys: "
                         "`title` (4-8 words, crisp), "
                         "`category`, "
@@ -161,6 +162,7 @@ def capture_voice_note(
     )
     slug_hint = f"{schema.folder_for(chosen_cat)}/{now.strftime('%Y-%m-%d-%H%M')}-{slugify(final_title)[:48]}"
     extra_fm: dict[str, Any] = {
+        "source": "voice",
         "origin": "voice",
         "recorded_at": now.isoformat(),
         "tags": tags,

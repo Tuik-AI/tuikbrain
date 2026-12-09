@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -30,6 +31,8 @@ from tuikbrain.connectors.mcp_oauth import (
     start_mcp_oauth,
 )
 from tuikbrain.indexer import slugify
+
+logger = logging.getLogger(__name__)
 
 FIREFLIES_GRAPHQL = "https://api.fireflies.ai/graphql"
 FIREFLIES_MCP_URL = "https://api.fireflies.ai/mcp"
@@ -92,6 +95,62 @@ def _get_fireflies_key() -> str | None:
     return str(saved["api_key"]).strip() if saved and saved.get("api_key") else None
 
 
+def _extract_mcp_text(result: Any) -> str:
+    return "\n".join(
+        getattr(c, "text", "")
+        for c in result.content
+        if getattr(c, "type", "") == "text"
+    )
+
+
+def _pick_fireflies_mcp_tools(tool_names: list[str]) -> tuple[str | None, str | None]:
+    list_tool: str | None = next(
+        (n for n in ("fireflies_get_transcripts", "get_transcripts") if n in tool_names),
+        None,
+    ) or next((n for n in tool_names if "transcripts" in n.lower()), None)
+    get_tool: str | None = next(
+        (n for n in ("fireflies_get_transcript", "get_transcript") if n in tool_names),
+        None,
+    ) or next(
+        (n for n in tool_names if n.lower().endswith("transcript") and "summary" not in n.lower()),
+        None,
+    )
+    return list_tool, get_tool
+
+
+def _parse_fireflies_transcript_list(raw_text: str) -> list[Any]:
+    try:
+        parsed = json.loads(raw_text)
+    except Exception as exc:
+        logger.debug("Failed decoding Fireflies MCP transcript list: %s", exc)
+        return []
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict):
+        items = parsed.get("transcripts") or parsed.get("data") or []
+        return list(items) if isinstance(items, list) else []
+    return []
+
+
+async def _fetch_fireflies_mcp_detail(
+    session: ClientSession,
+    get_tool: str,
+    item: dict[str, Any],
+) -> dict[str, Any]:
+    tid = str(item.get("id") or "")
+    if not tid:
+        return item
+    try:
+        res = await session.call_tool(get_tool, {"id": tid})
+        dp = json.loads(_extract_mcp_text(res))
+        if isinstance(dp, dict):
+            inner = dp.get("transcript")
+            return inner if isinstance(inner, dict) else dp
+    except Exception as exc:
+        logger.debug("Failed fetching Fireflies MCP transcript %s: %s", tid, exc)
+    return item
+
+
 async def _pull_fireflies_mcp_transcripts(limit: int = 20) -> list[dict[str, Any]]:
     auth = build_mcp_oauth_provider(
         cred_name="fireflies_mcp_oauth",
@@ -100,56 +159,29 @@ async def _pull_fireflies_mcp_transcripts(limit: int = 20) -> list[dict[str, Any
     )
     from mcp.shared._httpx_utils import create_mcp_http_client
 
-    async with create_mcp_http_client(auth=auth) as http_client:
-        async with streamable_http_client(FIREFLIES_MCP_URL, http_client=http_client) as streams:
-            read_stream, write_stream = streams[0], streams[1]
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                tools_resp = await session.list_tools()
-                tool_names = [t.name for t in tools_resp.tools]
-                list_tool: str | None = next(
-                    (n for n in ("fireflies_get_transcripts", "get_transcripts") if n in tool_names), None
-                ) or next((n for n in tool_names if "transcripts" in n.lower()), None)
-                get_tool: str | None = next(
-                    (n for n in ("fireflies_get_transcript", "get_transcript") if n in tool_names), None
-                ) or next(
-                    (n for n in tool_names if n.lower().endswith("transcript") and "summary" not in n.lower()), None
-                )
-                if not list_tool:
-                    return []
+    async with (
+        create_mcp_http_client(auth=auth) as http_client,
+        streamable_http_client(FIREFLIES_MCP_URL, http_client=http_client) as streams,
+    ):
+        read_stream, write_stream = streams[0], streams[1]
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            tools_resp = await session.list_tools()
+            list_tool, get_tool = _pick_fireflies_mcp_tools([t.name for t in tools_resp.tools])
+            if not list_tool:
+                return []
 
-                listed = await session.call_tool(list_tool, {"limit": limit})
-                raw_text = "\n".join(getattr(c, "text", "") for c in listed.content if getattr(c, "type", "") == "text")
-                transcripts: list[dict[str, Any]] = []
-                try:
-                    parsed = json.loads(raw_text)
-                    if isinstance(parsed, list):
-                        transcripts = parsed
-                    elif isinstance(parsed, dict):
-                        transcripts = parsed.get("transcripts") or parsed.get("data") or []
-                except Exception:
-                    return []
+            listed = await session.call_tool(list_tool, {"limit": limit})
+            transcripts = _parse_fireflies_transcript_list(_extract_mcp_text(listed))
+            if not get_tool:
+                return [t for t in transcripts[:limit] if isinstance(t, dict)]
 
-                if not get_tool:
-                    return transcripts[:limit]
-
-                detailed: list[dict[str, Any]] = []
-                for t in transcripts[:limit]:
-                    if not isinstance(t, dict):
-                        continue
-                    tid = str(t.get("id") or "")
-                    if tid:
-                        try:
-                            res = await session.call_tool(get_tool, {"id": tid})
-                            dtext = "\n".join(getattr(c, "text", "") for c in res.content if getattr(c, "type", "") == "text")
-                            dp = json.loads(dtext)
-                            if isinstance(dp, dict):
-                                detailed.append(dp.get("transcript") or dp)
-                                continue
-                        except Exception:
-                            pass
-                    detailed.append(t)
-                return detailed
+            detailed: list[dict[str, Any]] = []
+            for t in transcripts[:limit]:
+                if not isinstance(t, dict):
+                    continue
+                detailed.append(await _fetch_fireflies_mcp_detail(session, get_tool, t))
+            return detailed
 
 
 def _write_fireflies_transcripts(cfg: BrainConfig, transcripts: list[dict[str, Any]]) -> int:

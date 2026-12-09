@@ -6,7 +6,7 @@ import logging
 import os
 import re
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -126,7 +126,7 @@ _KV_SECRET_RE = re.compile(
 
 
 def redact_secrets_in_text(text: str) -> str:
-    """Redact obvious API tokens, DB credentials, and credential key-value lines before saving synced external content."""
+    """Redact obvious API tokens, DB credentials, and key-value secrets before saving external content."""
     if not text:
         return text
 
@@ -219,7 +219,8 @@ def _collect_trash_suppressions(vault_root: Path) -> tuple[set[str], set[str], s
         slugs.add(rel_slug)
         try:
             fm, body = parse_markdown(md_path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as exc:
+            logger.debug("Skipping unreadable trashed note %s: %s", md_path, exc)
             continue
         src = str(fm.get("source") or "").strip().lower()
         ext = str(fm.get("external_id") or fm.get("source_uid") or "").strip().lower()
@@ -240,7 +241,8 @@ def _collect_active_vault_emails(vault_root: Path) -> set[str]:
             continue
         try:
             fm, body = parse_markdown(md_path.read_text(encoding="utf-8"))
-        except Exception:
+        except Exception as exc:
+            logger.debug("Skipping unreadable person note %s: %s", md_path, exc)
             continue
         emails.update(extract_person_emails(fm, body, page_type="person", slug=f"people/{md_path.stem}"))
     return emails
@@ -299,8 +301,8 @@ def _resolve_db_cfg(vault_root: Path, cfg: BrainConfig | None = None) -> BrainCo
         loaded = load_config()
         if loaded.db_url and loaded.vault_path.resolve() == vault_root:
             return loaded
-    except Exception:
-        pass
+    except Exception as exc:
+        logger.debug("Could not auto-load DB config for %s: %s", vault_root, exc)
     return None
 
 
@@ -394,10 +396,8 @@ def ingest_session(cfg: BrainConfig | None = None, *, vault_path: Path | None = 
         yield state
     finally:
         if state.local_cache_dirty and not (state.cfg and state.cfg.db_url):
-            try:
+            with suppress(OSError):
                 _save_local_ingest_map(vault_root, state.ingested)
-            except OSError:
-                pass
         _ACTIVE_INGEST_STATE.reset(token)
 
 
@@ -598,10 +598,15 @@ def mark_ingested(
             ensure_ingest_state_tables(conn)
             conn.execute(
                 """
-                INSERT INTO ingested_items (source, external_id, page_slug, remote_updated_at, content_fingerprint, last_seen_at)
+                INSERT INTO ingested_items (
+                    source, external_id, page_slug, remote_updated_at, content_fingerprint, last_seen_at
+                )
                 VALUES (%s, %s, %s, %s, %s, NOW())
                 ON CONFLICT (source, external_id) DO UPDATE SET
-                    page_slug = CASE WHEN EXCLUDED.page_slug <> '' THEN EXCLUDED.page_slug ELSE ingested_items.page_slug END,
+                    page_slug = CASE
+                        WHEN EXCLUDED.page_slug <> '' THEN EXCLUDED.page_slug
+                        ELSE ingested_items.page_slug
+                    END,
                     remote_updated_at = EXCLUDED.remote_updated_at,
                     content_fingerprint = EXCLUDED.content_fingerprint,
                     last_seen_at = NOW()
@@ -721,6 +726,58 @@ def infer_company_from_email(email: str) -> str | None:
     return root.title() if len(root) >= 2 else None
 
 
+def _resolve_attendee_stub_target(
+    att: dict[str, str],
+    *,
+    vault_root: Path,
+    own: set[str],
+    state: _IngestSessionState,
+    known_emails: set[str],
+) -> tuple[str, str, str] | None:
+    email = str(att.get("email") or "").strip().lower()
+    name = str(att.get("name") or "").strip()
+    if email and (email in own or any(skip in email for skip in _SKIP_EMAIL_SUBSTRINGS)):
+        return None
+    if email and (email in state.suppressed_emails or email in known_emails):
+        return None
+    if not name and email:
+        local = email.split("@", 1)[0]
+        name = re.sub(r"[._+-]+", " ", local).strip().title()
+    if not name or len(name) < 2:
+        return None
+    stem = slugify(name)
+    if not stem:
+        return None
+    rel_slug = f"people/{stem}".lower()
+    if rel_slug in state.suppressed_slugs or (vault_root / ".trash" / f"{rel_slug}.md").exists():
+        return None
+    return name, email, stem
+
+
+def _build_attendee_person_note(
+    name: str,
+    email: str,
+    company: str | None,
+    source: str,
+) -> tuple[dict[str, Any], str]:
+    fm: dict[str, Any] = {
+        "type": "person",
+        "title": name,
+        "source": source,
+    }
+    if email:
+        fm["email"] = email
+        fm["emails"] = [email]
+    if company:
+        fm["company"] = company
+    lines = [f"# {name}", ""]
+    if company:
+        lines.append(f"- **Company:** [[{company}]]")
+    if email:
+        lines.append(f"- **Email:** {email}")
+    return fm, "\n".join(lines) + "\n"
+
+
 def ensure_attendee_person_stubs(
     vault_path: Path,
     attendees: list[dict[str, str]],
@@ -736,45 +793,24 @@ def ensure_attendee_person_stubs(
     known_emails = set(state.active_person_emails)
     created = 0
     for att in attendees:
-        email = str(att.get("email") or "").strip().lower()
-        name = str(att.get("name") or "").strip()
-        if email and (email in own or any(skip in email for skip in _SKIP_EMAIL_SUBSTRINGS)):
+        resolved = _resolve_attendee_stub_target(
+            att,
+            vault_root=vault_root,
+            own=own,
+            state=state,
+            known_emails=known_emails,
+        )
+        if resolved is None:
             continue
-        if email and (email in state.suppressed_emails or email in known_emails):
-            continue
-        if not name and email:
-            local = email.split("@", 1)[0]
-            name = re.sub(r"[._+-]+", " ", local).strip().title()
-        if not name or len(name) < 2:
-            continue
-        stem = slugify(name)
-        if not stem:
-            continue
-        rel_slug = f"people/{stem}".lower()
-        if rel_slug in state.suppressed_slugs or (vault_root / ".trash" / f"{rel_slug}.md").exists():
-            continue
+        name, email, stem = resolved
         dest = (vault_root / "people" / f"{stem}.md").resolve()
         if dest.exists():
             if email:
                 known_emails.add(email)
             continue
         company = str(att.get("company") or "").strip() or (infer_company_from_email(email) if email else None)
-        fm: dict[str, Any] = {
-            "type": "person",
-            "title": name,
-            "source": source,
-        }
-        if email:
-            fm["email"] = email
-            fm["emails"] = [email]
-        if company:
-            fm["company"] = company
-        lines = [f"# {name}", ""]
-        if company:
-            lines.append(f"- **Company:** [[{company}]]")
-        if email:
-            lines.append(f"- **Email:** {email}")
-        written = write_vault_note(vault_path, "people", stem, fm, "\n".join(lines) + "\n", cfg=cfg)
+        fm, body = _build_attendee_person_note(name, email, company, source)
+        written = write_vault_note(vault_path, "people", stem, fm, body, cfg=cfg)
         if written is not None:
             created += 1
             if email:

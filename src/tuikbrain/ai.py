@@ -87,9 +87,7 @@ def _is_unsafe_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
         or ip.is_unspecified
     ):
         return True
-    if isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET:
-        return True
-    return False
+    return isinstance(ip, ipaddress.IPv4Address) and ip in _CGNAT_NET
 
 
 def _validate_remote_image_url(url: str) -> None:
@@ -101,7 +99,8 @@ def _validate_remote_image_url(url: str) -> None:
     if host in {"localhost", "localhost.localdomain"} or host.endswith(".local") or host.endswith(".internal"):
         raise ValueError(f"Refusing to fetch internal host: {host}")
     try:
-        infos = socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except socket.gaierror as exc:
         raise ValueError(f"Could not resolve image host '{host}': {exc}") from exc
     if not infos:
@@ -189,8 +188,8 @@ def _close_all_clients() -> None:
         for client in _HTTP_CLIENTS.values():
             try:
                 client.close()
-            except Exception:
-                pass
+            except Exception as exc:
+                logger.debug("Ignoring error closing HTTP client: %s", exc)
         _HTTP_CLIENTS.clear()
 
 
@@ -318,9 +317,13 @@ class OpenRouterClient:
 
             if resp.status_code >= 400 and is_credits_error(resp.status_code, resp.text[:400]):
                 raise ProviderCreditsError("openrouter", detail=resp.text[:300])
-            if resp.status_code < 400 and resp.text[:400].lstrip().startswith("{") and '"error"' in resp.text[:400]:
-                if is_credits_error(resp.status_code, resp.text):
-                    raise ProviderCreditsError("openrouter", detail=resp.text[:300])
+            if (
+                resp.status_code < 400
+                and resp.text[:400].lstrip().startswith("{")
+                and '"error"' in resp.text[:400]
+                and is_credits_error(resp.status_code, resp.text)
+            ):
+                raise ProviderCreditsError("openrouter", detail=resp.text[:300])
 
             if resp.status_code in {429, 502, 503, 504} and attempt + 1 < max_attempts and files is None:
                 time.sleep(0.8 * (2**attempt))
@@ -466,7 +469,8 @@ class OpenRouterClient:
                         "type": "text",
                         "text": (
                             "Describe this image concisely for personal knowledge search. "
-                            "Include visible text/labels, key subjects, UI/diagram elements, and context in 2-4 sentences."
+                            "Include visible text/labels, key subjects, UI/diagram elements, "
+                            "and context in 2-4 sentences."
                         ),
                     },
                     {"type": "image_url", "image_url": {"url": data_url}},

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from typing import Any
 
@@ -27,6 +28,8 @@ from tuikbrain.connectors.mcp_oauth import (
     start_mcp_oauth,
 )
 from tuikbrain.indexer import slugify
+
+logger = logging.getLogger(__name__)
 
 NOTION_API = "https://api.notion.com/v1"
 NOTION_VERSION = "2022-06-28"
@@ -128,6 +131,89 @@ def _render_blocks(blocks: list[dict[str, Any]]) -> str:
     return "\n\n".join(lines).strip()
 
 
+def _extract_mcp_text(result: Any) -> str:
+    return "\n".join(
+        getattr(c, "text", "")
+        for c in result.content
+        if getattr(c, "type", "") == "text"
+    )
+
+
+def _pick_notion_mcp_tools(tool_names: list[str]) -> tuple[str | None, str | None]:
+    search_tool: str | None = next(
+        (n for n in ("notion-search", "search") if n in tool_names),
+        None,
+    ) or next((n for n in tool_names if "search" in n.lower()), None)
+    fetch_tool: str | None = next(
+        (n for n in ("notion-fetch", "fetch") if n in tool_names),
+        None,
+    ) or next((n for n in tool_names if "fetch" in n.lower()), None)
+    return search_tool, fetch_tool
+
+
+def _parse_notion_search_results(raw_text: str) -> list[Any]:
+    try:
+        parsed = json.loads(raw_text)
+    except Exception as exc:
+        logger.debug("Failed decoding Notion MCP search payload: %s", exc)
+        return []
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict):
+        items = parsed.get("results") or parsed.get("pages") or []
+        return list(items) if isinstance(items, list) else []
+    return []
+
+
+async def _enrich_notion_page_from_fetch(
+    session: ClientSession,
+    fetch_tool: str,
+    pid: str,
+    title: str,
+    url: str,
+    content: str,
+) -> tuple[str, str, str]:
+    try:
+        fetched = await session.call_tool(fetch_tool, {"id": pid})
+        ftext = _extract_mcp_text(fetched)
+    except Exception as exc:
+        logger.debug("Failed fetching Notion MCP page %s: %s", pid, exc)
+        return title, url, content
+    try:
+        fparsed = json.loads(ftext)
+    except Exception as exc:
+        logger.debug("Notion MCP fetch payload for %s is plain text: %s", pid, exc)
+        return title, url, ftext or content
+    if isinstance(fparsed, dict):
+        return (
+            str(fparsed.get("title") or title),
+            str(fparsed.get("url") or url),
+            str(fparsed.get("text") or fparsed.get("content") or ftext),
+        )
+    return title, url, ftext
+
+
+async def _fetch_notion_mcp_page(
+    session: ClientSession,
+    fetch_tool: str | None,
+    item: dict[str, Any],
+) -> dict[str, Any]:
+    pid = str(item.get("id") or item.get("url") or "")
+    title = str(item.get("title") or "Notion Page")
+    url = str(item.get("url") or "")
+    content = str(item.get("text") or item.get("content") or "")
+    if fetch_tool and pid:
+        title, url, content = await _enrich_notion_page_from_fetch(
+            session,
+            fetch_tool,
+            pid,
+            title,
+            url,
+            content,
+        )
+    return {"id": pid, "title": title, "url": url, "content": content}
+
+
 async def _pull_notion_mcp_pages(limit: int = 25) -> list[dict[str, Any]]:
     auth = build_mcp_oauth_provider(
         cred_name="notion_mcp_oauth",
@@ -136,60 +222,26 @@ async def _pull_notion_mcp_pages(limit: int = 25) -> list[dict[str, Any]]:
     )
     from mcp.shared._httpx_utils import create_mcp_http_client
 
-    async with create_mcp_http_client(auth=auth) as http_client:
-        async with streamable_http_client(NOTION_MCP_URL, http_client=http_client) as streams:
-            read_stream, write_stream = streams[0], streams[1]
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                tools_resp = await session.list_tools()
-                tool_names = [t.name for t in tools_resp.tools]
-                search_tool: str | None = next(
-                    (n for n in ("notion-search", "search") if n in tool_names), None
-                ) or next((n for n in tool_names if "search" in n.lower()), None)
-                fetch_tool: str | None = next(
-                    (n for n in ("notion-fetch", "fetch") if n in tool_names), None
-                ) or next((n for n in tool_names if "fetch" in n.lower()), None)
-                if not search_tool:
-                    return []
+    async with (
+        create_mcp_http_client(auth=auth) as http_client,
+        streamable_http_client(NOTION_MCP_URL, http_client=http_client) as streams,
+    ):
+        read_stream, write_stream = streams[0], streams[1]
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            tools_resp = await session.list_tools()
+            search_tool, fetch_tool = _pick_notion_mcp_tools([t.name for t in tools_resp.tools])
+            if not search_tool:
+                return []
 
-                search_res = await session.call_tool(search_tool, {"query": ""})
-                raw_text = "\n".join(getattr(c, "text", "") for c in search_res.content if getattr(c, "type", "") == "text")
-                results: list[dict[str, Any]] = []
-                try:
-                    parsed = json.loads(raw_text)
-                    if isinstance(parsed, list):
-                        results = parsed
-                    elif isinstance(parsed, dict):
-                        results = parsed.get("results") or parsed.get("pages") or []
-                except Exception:
-                    return []
-
-                pages: list[dict[str, Any]] = []
-                for item in results[:limit]:
-                    if not isinstance(item, dict):
-                        continue
-                    pid = str(item.get("id") or item.get("url") or "")
-                    title = str(item.get("title") or "Notion Page")
-                    url = str(item.get("url") or "")
-                    content = str(item.get("text") or item.get("content") or "")
-                    if fetch_tool and pid:
-                        try:
-                            fetched = await session.call_tool(fetch_tool, {"id": pid})
-                            ftext = "\n".join(getattr(c, "text", "") for c in fetched.content if getattr(c, "type", "") == "text")
-                            try:
-                                fparsed = json.loads(ftext)
-                                if isinstance(fparsed, dict):
-                                    title = str(fparsed.get("title") or title)
-                                    url = str(fparsed.get("url") or url)
-                                    content = str(fparsed.get("text") or fparsed.get("content") or ftext)
-                                else:
-                                    content = ftext
-                            except Exception:
-                                content = ftext or content
-                        except Exception:
-                            pass
-                    pages.append({"id": pid, "title": title, "url": url, "content": content})
-                return pages
+            search_res = await session.call_tool(search_tool, {"query": ""})
+            results = _parse_notion_search_results(_extract_mcp_text(search_res))
+            pages: list[dict[str, Any]] = []
+            for item in results[:limit]:
+                if not isinstance(item, dict):
+                    continue
+                pages.append(await _fetch_notion_mcp_page(session, fetch_tool, item))
+            return pages
 
 
 def ingest_notion(cfg: BrainConfig, *, limit: int = 25) -> dict[str, Any]:

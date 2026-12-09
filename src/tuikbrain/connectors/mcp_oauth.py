@@ -4,6 +4,8 @@ import base64
 import hashlib
 import hmac
 import html
+import logging
+import os
 import re
 import secrets
 import time
@@ -18,8 +20,119 @@ from mcp.shared.auth import OAuthClientInformationFull, OAuthClientMetadata, OAu
 from pydantic import AnyUrl
 
 from tuikbrain.connectors.creds import load_cred, save_cred
+from tuikbrain.connectors.oauth_relay import _resolve_agent_env_path
+
+logger = logging.getLogger(__name__)
 
 _URL_RE = re.compile(r"https?://[^\s<>\"']+")
+
+
+def _load_relay_config() -> tuple[str, str]:
+    """Read optional 1-tap OAuth relay URL and secret from env or profile .env."""
+    relay_url = os.environ.get("TUIK_RELAY_URL", "").strip()
+    relay_secret = (
+        os.environ.get("TUIK_RELAY_OAUTH_SECRET", "").strip()
+        or os.environ.get("TUIK_RELAY_SECRET", "").strip()
+    )
+    if not (relay_url and relay_secret):
+        env_path = _resolve_agent_env_path()
+        if env_path is not None and env_path.exists():
+            try:
+                parsed: dict[str, str] = {}
+                for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+                    line = raw_line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    parsed[k.strip()] = v.strip().strip('"').strip("'")
+                if not relay_url:
+                    relay_url = parsed.get("TUIK_RELAY_URL", "").strip()
+                if not relay_secret:
+                    relay_secret = (
+                        parsed.get("TUIK_RELAY_OAUTH_SECRET", "").strip()
+                        or parsed.get("TUIK_RELAY_SECRET", "").strip()
+                    )
+            except OSError as exc:
+                logger.debug("Failed reading relay config from %s: %s", env_path, exc)
+    if not relay_url or not relay_secret:
+        return "", ""
+    clean_url = relay_url.rstrip("/")
+    parsed_url = urlparse(clean_url)
+    if parsed_url.scheme == "https" and parsed_url.netloc:
+        return clean_url, relay_secret
+    if parsed_url.scheme == "http" and parsed_url.hostname in {"127.0.0.1", "localhost", "::1"}:
+        return clean_url, relay_secret
+    logger.warning("Ignoring invalid TUIK_RELAY_URL (must use https://): %s", relay_url)
+    return "", ""
+
+
+def _register_relay_state(
+    relay_url: str,
+    relay_secret: str,
+    *,
+    state: str,
+    provider: str,
+    http_client_cls: Any = httpx.Client,
+) -> str | None:
+    """Register an OAuth state with the optional 1-tap relay; returns poll_secret on success or None."""
+    try:
+        with http_client_cls(timeout=15.0) as client:
+            resp = client.post(
+                f"{relay_url}/oauth/register",
+                headers={"Authorization": f"Bearer {relay_secret}"},
+                json={"state": state, "provider": provider},
+            )
+            resp.raise_for_status()
+            body = resp.json() if hasattr(resp, "json") else {}
+            if isinstance(body, dict) and body.get("poll_secret"):
+                return str(body["poll_secret"]).strip()
+            return relay_secret
+    except Exception as exc:
+        logger.warning("OAuth relay registration failed for %s; falling back to localhost flow: %s", provider, exc)
+        return None
+
+
+def poll_relay_oauth_callback(
+    *,
+    relay_url: str,
+    state: str,
+    poll_secret: str,
+    provider: str,
+    listen_seconds: int = 120,
+    poll_interval_seconds: float = 2.0,
+    http_client_cls: Any = httpx.Client,
+) -> str | None:
+    """Poll the 1-tap OAuth relay until the authorization code arrives or timeout elapses."""
+    deadline = time.time() + max(0, listen_seconds)
+    headers = {"Authorization": f"Bearer {poll_secret}"}
+    with http_client_cls(timeout=15.0) as client:
+        while True:
+            resp = client.get(
+                f"{relay_url}/oauth/poll",
+                params={"state": state},
+                headers=headers,
+            )
+            status_code = getattr(resp, "status_code", 200)
+            if status_code == 200:
+                data = resp.json() if hasattr(resp, "json") else {}
+                if isinstance(data, dict):
+                    err = str(data.get("error_description") or data.get("error") or "").strip()
+                    if err:
+                        raise RuntimeError(f"{provider.title()} sign-in did not complete: {err}")
+                    code = str(data.get("code") or "").strip()
+                    if code:
+                        got_state = str(data.get("state") or state).strip()
+                        if state and (not got_state or not hmac.compare_digest(got_state, state)):
+                            raise ValueError(
+                                "OAuth relay callback state did not match the active sign-in session."
+                            )
+                        return code
+            elif status_code not in {202, 204, 404}:
+                resp.raise_for_status()
+            if time.time() >= deadline:
+                return None
+            if poll_interval_seconds > 0:
+                time.sleep(poll_interval_seconds)
 
 
 def pkce_pair() -> tuple[str, str]:
@@ -58,6 +171,7 @@ def capture_local_oauth_callback(
             self.wfile.write(body.encode("utf-8"))
 
         def log_message(self, format: str, *args: Any) -> None:
+            del format, args
             return
 
     server = HTTPServer(("127.0.0.1", redirect_port), Handler)
@@ -188,11 +302,29 @@ def start_mcp_oauth(
     save_cred_fn: Any = None,
     http_client_cls: Any = None,
 ) -> dict[str, Any]:
-    redirect_uri = f"http://127.0.0.1:{redirect_port}/callback"
     disc_impl = discover_fn or discover_mcp_oauth
     load_impl = load_cred_fn or load_cred
     save_impl = save_cred_fn or save_cred
     client_impl = http_client_cls or httpx.Client
+
+    verifier, challenge = pkce_pair()
+    state = secrets.token_urlsafe(16)
+
+    redirect_uri = f"http://127.0.0.1:{redirect_port}/callback"
+    relay_url, relay_secret = _load_relay_config()
+    relay_poll_secret: str | None = None
+    using_relay = False
+    if relay_url and relay_secret:
+        relay_poll_secret = _register_relay_state(
+            relay_url,
+            relay_secret,
+            state=state,
+            provider=provider,
+            http_client_cls=client_impl,
+        )
+        if relay_poll_secret:
+            redirect_uri = f"{relay_url}/oauth/callback"
+            using_relay = True
 
     disc = disc_impl(prm_url, mcp_url)
     client_info = _register_mcp_client(
@@ -205,8 +337,6 @@ def start_mcp_oauth(
         http_client_cls=client_impl,
     )
 
-    verifier, challenge = pkce_pair()
-    state = secrets.token_urlsafe(16)
     params = {
         "response_type": "code",
         "client_id": client_info["client_id"],
@@ -225,10 +355,27 @@ def start_mcp_oauth(
         "resource": disc["resource"],
         "client_id": client_info["client_id"],
     }
+    if using_relay and relay_poll_secret:
+        pending_payload["relay_url"] = relay_url
+        pending_payload["relay_poll_secret"] = relay_poll_secret
     save_impl(pending_cred_name, pending_payload)
 
     if paste_mode:
         extra = f" {api_key_hint.strip()}" if api_key_hint.strip() else ""
+        if using_relay:
+            return {
+                "status": "pending_oauth",
+                "provider": f"{provider}_mcp",
+                "auth_url": auth_url,
+                "paste_mode": False,
+                "relay_mode": True,
+                "state": state,
+                "next_step": (
+                    f"Open the sign-in link in your browser and approve {provider.title()}. "
+                    "Once approved, sign-in completes automatically."
+                    f"{extra}"
+                ),
+            }
         return {
             "status": "pending_oauth",
             "provider": f"{provider}_mcp",
@@ -242,27 +389,52 @@ def start_mcp_oauth(
             ),
         }
 
-    code = capture_local_oauth_callback(
-        provider=provider,
-        redirect_port=redirect_port,
-        auth_url=auth_url,
-        expected_state=state,
-        listen_seconds=listen_seconds,
-    )
-    if not code:
-        return {
-            "status": "pending_oauth",
-            "provider": f"{provider}_mcp",
-            "auth_url": auth_url,
-            "paste_mode": True,
-            "next_step": "Timed out waiting for local callback. Finish login in browser, copy the `http://127.0.0.1:...` redirect URL, and paste it back here.",
-        }
+    if using_relay and relay_poll_secret:
+        print(f"Open this URL in your browser to connect {provider.title()}:\n\n{auth_url}\n")
+        code = poll_relay_oauth_callback(
+            relay_url=relay_url,
+            state=state,
+            poll_secret=relay_poll_secret,
+            provider=provider,
+            listen_seconds=listen_seconds,
+            http_client_cls=client_impl,
+        )
+        if not code:
+            return {
+                "status": "pending_oauth",
+                "provider": f"{provider}_mcp",
+                "auth_url": auth_url,
+                "paste_mode": False,
+                "relay_mode": True,
+                "state": state,
+                "next_step": "Timed out waiting for relay callback. Finish login in browser and retry.",
+            }
+    else:
+        code = capture_local_oauth_callback(
+            provider=provider,
+            redirect_port=redirect_port,
+            auth_url=auth_url,
+            expected_state=state,
+            listen_seconds=listen_seconds,
+        )
+        if not code:
+            return {
+                "status": "pending_oauth",
+                "provider": f"{provider}_mcp",
+                "auth_url": auth_url,
+                "paste_mode": True,
+                "next_step": (
+                    "Timed out waiting for local callback. Finish login in browser, "
+                    "copy the `http://127.0.0.1:...` redirect URL, and paste it back here."
+                ),
+            }
 
+    verified_callback_url = f"{redirect_uri}?{urlencode({'code': code, 'state': state})}"
     return finish_mcp_oauth(
         provider=provider,
         cred_name=cred_name,
         pending_cred_name=pending_cred_name,
-        code_or_url=code,
+        code_or_url=verified_callback_url,
         load_cred_fn=load_impl,
         save_cred_fn=save_impl,
         http_client_cls=client_impl,
@@ -281,11 +453,22 @@ def _extract_oauth_code(provider: str, code_or_url: str, expected_state: str) ->
         if err:
             raise RuntimeError(f"{provider.title()} sign-in did not complete: {err}")
         pasted_state = (qs.get("state") or [""])[0].strip()
-        if pasted_state and expected_state and not hmac.compare_digest(pasted_state, expected_state):
-            raise ValueError("That redirect URL does not match your latest sign-in link. Please request a fresh link and try again.")
+        if expected_state and (not pasted_state or not hmac.compare_digest(pasted_state, expected_state)):
+            raise ValueError(
+                "That redirect URL is missing or has an invalid OAuth state for your latest sign-in link. "
+                "Please request a fresh link and try again."
+            )
         code = (qs.get("code") or [""])[0]
+    elif expected_state:
+        raise ValueError(
+            "Paste the full redirect URL (including both code and state) from your browser address bar "
+            "so OAuth state can be verified."
+        )
     if not code:
-        raise ValueError("Could not find the sign-in code in that URL. Copy the full `http://127.0.0.1:...` redirect URL from your browser address bar.")
+        raise ValueError(
+            "Could not find the sign-in code in that URL. "
+            "Copy the full `http://127.0.0.1:...` redirect URL from your browser address bar."
+        )
     return code
 
 
@@ -341,7 +524,9 @@ def build_mcp_oauth_provider(
     redirect_uri_override: str | None = None,
 ) -> OAuthClientProvider:
     saved = load_cred(cred_name) or {}
-    redirect_uri = redirect_uri_override or str(saved.get("registered_redirect_uri") or f"http://127.0.0.1:{redirect_port}/callback")
+    redirect_uri = redirect_uri_override or str(
+        saved.get("registered_redirect_uri") or f"http://127.0.0.1:{redirect_port}/callback"
+    )
     return OAuthClientProvider(
         server_url=mcp_url,
         client_metadata=OAuthClientMetadata(

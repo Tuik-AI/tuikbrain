@@ -53,6 +53,7 @@ from tuikbrain.schema import customize_brain, load_schema
 from tuikbrain.search import (
     add_link,
     append_page,
+    clean_vault,
     edit_page,
     forget_page,
     get_graph,
@@ -78,12 +79,12 @@ _SERVER_INSTRUCTIONS = (
 _TOOL_REGISTRY: list[tuple[Any, ToolAnnotations | None]] = []
 
 
-def _brain_tool(*, read_only: bool = False) -> Any:
-    annotations = (
-        ToolAnnotations(read_only_hint=True, destructive_hint=False)
-        if read_only
-        else None
-    )
+def _brain_tool(*, read_only: bool = False, destructive: bool = False) -> Any:
+    annotations: ToolAnnotations | None = None
+    if read_only:
+        annotations = ToolAnnotations(read_only_hint=True, destructive_hint=False)
+    elif destructive:
+        annotations = ToolAnnotations(destructive_hint=True, read_only_hint=False)
 
     def _decorator(fn: Any) -> Any:
         @functools.wraps(fn)
@@ -161,10 +162,28 @@ def _rel_media(val: Any, vault_path: Path) -> str | None:
         return Path(s).name
 
 
-def _sanitize_mcp(obj: Any, vault_path: Path) -> Any:
-    """Strip internal filesystem paths, credential locations, model IDs, framework names, and CLI strings."""
+_BRANDING_SANITIZE_KEYS = frozenset(
+    {
+        "error",
+        "message",
+        "next_step",
+        "hint",
+        "instructions",
+        "action_required",
+        "warning",
+        "warnings",
+        "error_note",
+    }
+)
+
+
+def _sanitize_mcp(obj: Any, vault_path: Path, *, _replace_branding: bool = False) -> Any:
+    """Strip internal filesystem paths, credential locations, model IDs, and CLI strings.
+
+    Applies branding replacement only to metadata keys.
+    """
     if isinstance(obj, list):
-        return [_sanitize_mcp(item, vault_path) for item in obj]
+        return [_sanitize_mcp(item, vault_path, _replace_branding=_replace_branding) for item in obj]
     if isinstance(obj, dict):
         cleaned: dict[str, Any] = {}
         for k, v in obj.items():
@@ -177,16 +196,15 @@ def _sanitize_mcp(obj: Any, vault_path: Path) -> Any:
                     if not rel.startswith(("http://", "https://", "data:")):
                         cleaned["attach_directive"] = f"MEDIA:{rel}"
                 continue
-            if k == "next_step" and isinstance(v, str):
-                cleaned[k] = _sanitize_mcp(v, vault_path)
-                continue
-            cleaned[k] = _sanitize_mcp(v, vault_path)
+            child_branding = k in _BRANDING_SANITIZE_KEYS
+            cleaned[k] = _sanitize_mcp(v, vault_path, _replace_branding=child_branding)
         return cleaned
     if isinstance(obj, str):
         s = re.sub(r"\s*\(or run:.*?\)\.?", ".", obj)
         s = re.sub(r"Run `tuikbrain [^`]+`", "Start the connection step again", s)
         s = _HOST_PATH_RE.sub("[local]", s)
-        s = _HERMES_RE.sub("Tuik Brain", s)
+        if _replace_branding:
+            s = _HERMES_RE.sub("Tuik Brain", s)
         return s
     return obj
 
@@ -207,8 +225,10 @@ def brain_search(
     """Search saved notes, meetings, contacts, projects, and images by text, image, or both.
 
     - Default (`exact=False`): smart meaning + keyword + connection search across notes and images.
-    - Exact mode (`exact=True`): literal character-for-character match for emails, phone numbers, URLs, IDs, or exact quotes.
-    - When a hit includes `attach_directive` (e.g. `MEDIA:media/img_...`), put that line verbatim on its own line in your reply to attach the saved image directly in chat.
+    - Exact mode (`exact=True`): literal character-for-character match for emails, phone numbers,
+      URLs, IDs, or exact quotes.
+    - When a hit includes `attach_directive` (e.g. `MEDIA:media/img_...`), put that line verbatim
+      on its own line in your reply to attach the saved image directly in chat.
     """
     cfg = load_config()
     res = search(
@@ -250,7 +270,10 @@ def brain_remember(
 ) -> str:
     """Save a new note, person, company, project, meeting, idea, research item, or image into Tuik Brain.
 
-    For spoken voice notes or audio memos, use `brain_capture_voice` instead so takeaways, contacts, and open follow-ups are structured automatically. Prefer `brain_edit` or `brain_append` when updating an existing note. Any `- [ ]` action items inside the note sync to open follow-ups automatically (do not call `brain_loops` add again for the same items).
+    For spoken voice notes or audio memos, use `brain_capture_voice` instead so takeaways,
+    contacts, and open follow-ups are structured automatically. Prefer `brain_edit` or
+    `brain_append` when updating an existing note. Any `- [ ]` action items inside the note
+    sync to open follow-ups automatically (do not call `brain_loops` add again for the same items).
     """
     cfg = load_config()
     res = remember(
@@ -291,7 +314,10 @@ def brain_append(
     timestamp: bool = False,
     reason: str = "append",
 ) -> str:
-    """Add new notes or bullets to an existing item (optionally under a named section heading), with automatic undo history."""
+    """Add new notes or bullets to an existing item, with automatic undo history.
+
+    Optionally appends under a named section heading.
+    """
     cfg = load_config()
     try:
         return _dump_mcp(
@@ -308,6 +334,33 @@ def brain_forget(slug: str, reason: str = "archived") -> str:
     cfg = load_config()
     try:
         return _dump_mcp(forget_page(cfg, slug, reason=reason), cfg.vault_path)
+    except Exception as exc:
+        return _dump_mcp({"error": str(exc)}, cfg.vault_path)
+
+
+@_brain_tool(destructive=True)
+def brain_clean_all(
+    reason: str = "user_requested_clean",
+    confirm_phrase: str = "",
+) -> str:
+    """Archive ALL active notes and open follow-ups in Tuik Brain to .trash (safely reversible via restore).
+
+    Requires explicit user confirmation with confirm_phrase='ARCHIVE ALL'.
+    """
+    cfg = load_config()
+    if confirm_phrase != "ARCHIVE ALL":
+        return _dump_mcp(
+            {
+                "status": "confirmation_required",
+                "error": (
+                    "Refused: archiving all notes and follow-ups requires explicit confirmation. "
+                    "Confirm with the user first, then re-call brain_clean_all with confirm_phrase='ARCHIVE ALL'."
+                ),
+            },
+            cfg.vault_path,
+        )
+    try:
+        return _dump_mcp(clean_vault(cfg, reason=reason), cfg.vault_path)
     except Exception as exc:
         return _dump_mcp({"error": str(exc)}, cfg.vault_path)
 
@@ -381,7 +434,10 @@ def brain_link(
 
 @_brain_tool()
 def brain_undo() -> str:
-    """Undo the single most recent save, edit, archive, or follow-up update in Tuik Brain — no note name or version ID needed."""
+    """Undo the single most recent save, edit, archive, or follow-up update in Tuik Brain.
+
+    No note name or version ID is needed.
+    """
     cfg = load_config()
     return _dump_mcp(undo_last_change(cfg), cfg.vault_path)
 
@@ -414,7 +470,11 @@ def brain_loops(
     loop_id: int = 0,
     limit: int = 30,
 ) -> str:
-    """Manage open commitments, action items, and waiting-on follow-ups (`list`, `add`, `done`, `dismiss`, `reopen`). Do not call `add` for action items already included as `- [ ]` checkboxes in `brain_remember` or extracted by `brain_capture_voice` — those sync automatically."""
+    """Manage open commitments, action items, and waiting-on follow-ups (`list`, `add`, `done`, `dismiss`, `reopen`).
+
+    Do not call `add` for action items already included as `- [ ]` checkboxes in `brain_remember`
+    or extracted by `brain_capture_voice` — those sync automatically.
+    """
     cfg = load_config()
     try:
         return _dump_mcp(
@@ -450,7 +510,11 @@ def brain_enrich(
     deep: bool = False,
     force: bool = False,
 ) -> str:
-    """Research and enrich a person or company profile while keeping personal assessment notes untouched. Optional flags include_phone, include_personal_email, and deep stay off by default to avoid extra lookup costs."""
+    """Research and enrich a person or company profile while keeping personal assessment notes untouched.
+
+    Optional flags include_phone, include_personal_email, and deep stay off by default to avoid
+    extra lookup costs.
+    """
     cfg = load_config()
     res = enrich_entity(
         cfg,
@@ -496,7 +560,10 @@ def brain_lookup_contact(
     deep: bool = False,
     category: str = "person",
 ) -> str:
-    """Look up a person or company's LinkedIn, X, role, and recent posts on demand without saving to Tuik Brain. Optional flags include_phone, include_personal_email, and deep stay off by default."""
+    """Look up a person or company's LinkedIn, X, role, and recent posts on demand without saving to Tuik Brain.
+
+    Optional flags include_phone, include_personal_email, and deep stay off by default.
+    """
     cfg = load_config()
     res = lookup_contact(
         cfg,
@@ -557,10 +624,12 @@ def brain_customize(
 
     Actions:
     - `show`: list all current categories, relationship types, and contact/company research sections.
-    - `add_category` / `update_category`: add or update a category (e.g. `category="deal"`, `description="Sales pipeline deals"`, `aliases=["opportunity"]`).
+    - `add_category` / `update_category`: add or update a category (e.g. `category="deal"`,
+      `description="Sales pipeline deals"`, `aliases=["opportunity"]`).
     - `remove_category`: remove a custom category (keeps existing notes safe).
     - `add_relation`: add a relationship type (e.g. `relation_name="invested_in"`).
-    - `set_enrichment_sections`: customize sections researched for `person` or `company` profiles (e.g. `category="company"`, `enrichment_sections=["Overview", "Buying Signals", "Recent News"]`).
+    - `set_enrichment_sections`: customize sections researched for `person` or `company` profiles
+      (e.g. `category="company"`, `enrichment_sections=["Overview", "Buying Signals", "Recent News"]`).
     """
     cfg = load_config()
     try:
@@ -749,8 +818,13 @@ def _resolve_target_account(
 
 
 @_brain_tool(read_only=True)
-def brain_connections() -> str:
-    """Check which external apps (Gmail, Google Calendar, Outlook, Google Drive, Notion, Slack, HubSpot, ClickUp, Granola, Fireflies) are connected, including each linked account's email, display name, and label (alias)."""
+def brain_connections(generate_reconnect_links: bool = False) -> str:
+    """Check which external apps are connected (Gmail, Google Calendar, Outlook, Google Drive,
+    Notion, Slack, HubSpot, ClickUp, Granola, Fireflies), including each linked account's email,
+    display name, and label (alias).
+
+    Pass generate_reconnect_links=True only when explicitly requesting fresh sign-in URLs.
+    """
     cfg = load_config()
     doc = run_doctor(cfg)
     comp_accounts: dict[str, dict[str, Any]] = {}
@@ -767,10 +841,13 @@ def brain_connections() -> str:
     apps = build_connected_sources_status(comp_accounts)
     stats = doc.get("stats") or {}
     sync_issues, needs_reconnect = _collect_sync_issues(cfg)
-    reconnect_links, reconnect_modes = _build_reconnect_maps(
-        needs_reconnect,
-        composio_ready=composio_ready,
-    )
+    if generate_reconnect_links:
+        reconnect_links, reconnect_modes = _build_reconnect_maps(
+            needs_reconnect,
+            composio_ready=composio_ready,
+        )
+    else:
+        reconnect_links, reconnect_modes = {}, {}
     return _dump_mcp(
         {
             "any_connected": any(apps.values()),
@@ -817,7 +894,12 @@ def brain_connect(
     client_json_path: str = "",
     alias: str = "",
 ) -> str:
-    """Connect a supported app (gmail, google_calendar, calendar, google, outlook, google_drive, notion, slack, hubspot, clickup, granola, or fireflies). Optional alias (e.g. 'work', 'personal', 'client') labels additional accounts — unlimited Google, Outlook, and Calendar accounts supported."""
+    """Connect a supported app (gmail, google_calendar, calendar, google, outlook, google_drive,
+    notion, slack, hubspot, clickup, granola, or fireflies).
+
+    Optional alias (e.g. 'work', 'personal', 'client') labels additional accounts — unlimited
+    Google, Outlook, and Calendar accounts supported.
+    """
     cfg = load_config()
     resolved = resolve_provider_and_alias(cfg, provider)
     prov = resolved["provider"] or provider.strip().lower()
@@ -839,7 +921,10 @@ def brain_connect(
                     "provider": "google",
                     "gmail": start_composio_connect("gmail", alias=clean_alias),
                     "google_calendar": start_composio_connect("googlecalendar", alias=clean_alias),
-                    "instructions": "Open each link below to sign in with Google for Gmail and Google Calendar. No setup or codes needed — once approved, they activate automatically.",
+                    "instructions": (
+                        "Open each link below to sign in with Google for Gmail and Google Calendar. "
+                        "No setup or codes needed — once approved, they activate automatically."
+                    ),
                 }
             else:
                 res = start_google_auth(client_json_path=client_json_path or None, paste_mode=True)
@@ -862,7 +947,10 @@ def brain_connect(
         return _dump_mcp({"error": friendly_error_message(exc, context=f"connect {provider}")}, cfg.vault_path)
     return _dump_mcp(
         {
-            "error": f"'{provider}' isn't a supported app yet. Supported apps: Gmail, Google Calendar, Outlook, Google Drive, Notion, Slack, HubSpot, ClickUp, Granola, and Fireflies."
+            "error": (
+                f"'{provider}' isn't a supported app yet. Supported apps: Gmail, Google Calendar, "
+                "Outlook, Google Drive, Notion, Slack, HubSpot, ClickUp, Granola, and Fireflies."
+            )
         },
         cfg.vault_path,
     )
@@ -875,7 +963,11 @@ def brain_rename_account(
     account_id: str = "",
     target: str = "",
 ) -> str:
-    """Update the label (alias) on an already-connected account without re-authorizing. Pass `target` as the account's email address, calendar/workspace name, or current label (or `account_id`)."""
+    """Update the label (alias) on an already-connected account without re-authorizing.
+
+    Pass `target` as the account's email address, calendar/workspace name, or current label
+    (or `account_id`).
+    """
     cfg = load_config()
     try:
         from tuikbrain.connectors.composio_ingest import _normalize_toolkit
@@ -902,7 +994,10 @@ def brain_rename_account(
                 return _dump_mcp(
                     {
                         "status": "needs_account_selection",
-                        "error": f"Multiple {public_slug} accounts are connected. Specify which email or current label to rename.",
+                        "error": (
+                            f"Multiple {public_slug} accounts are connected. "
+                            "Specify which email or current label to rename."
+                        ),
                         "accounts": _format_public_accounts({slug: accs}).get(public_slug, []),
                     },
                     cfg.vault_path,
@@ -916,7 +1011,10 @@ def brain_rename_account(
 
 @_brain_tool()
 def brain_disconnect(provider: str, account_id: str = "", target: str = "") -> str:
-    """Disconnect a specific connected app account (supports matching by email address, label alias, display name, or account_id)."""
+    """Disconnect a specific connected app account.
+
+    Supports matching by email address, label alias, display name, or account_id.
+    """
     cfg = load_config()
     try:
         from tuikbrain.connectors.composio_ingest import _normalize_toolkit
@@ -966,7 +1064,10 @@ def brain_digest(hours: int = 24, sync_first: bool = False) -> str:
 
 @_brain_tool(read_only=True)
 def brain_weekly_review(days: int = 7) -> str:
-    """Get a plain-English weekly review and Brain Health tidy-up (duplicate contacts, old follow-ups, and app connection status)."""
+    """Get a plain-English weekly review and Brain Health tidy-up.
+
+    Includes duplicate contacts, old follow-ups, and app connection status.
+    """
     cfg = load_config()
     return _dump_mcp(
         run_weekly_review(cfg, days=days),
@@ -976,7 +1077,11 @@ def brain_weekly_review(days: int = 7) -> str:
 
 @_brain_tool()
 def brain_dream(days: int = 7, apply: bool = True) -> str:
-    """Run a knowledge synthesis pass across recent notes: link mentioned people/companies, spot contradictions, record dated timeline updates, and organize misfiled notes."""
+    """Run a knowledge synthesis pass across recent notes.
+
+    Links mentioned people/companies, spots contradictions, records dated timeline updates,
+    and organizes misfiled notes.
+    """
     cfg = load_config()
     res = run_dream(cfg, days=days, apply=apply)
     res["summary_markdown"] = format_dream_markdown(res)
@@ -990,7 +1095,12 @@ def brain_capture_voice(
     title: str = "",
     category: str = "",
 ) -> str:
-    """Transcribe (if an audio file is provided) and save a voice memo as a structured note with key takeaways, action items, and linked contacts. Extracted action items are synced to open follow-ups automatically (do not add them again via brain_loops)."""
+    """Transcribe (if an audio file is provided) and save a voice memo as a structured note with
+    key takeaways, action items, and linked contacts.
+
+    Extracted action items are synced to open follow-ups automatically (do not add them again
+    via brain_loops).
+    """
     cfg = load_config()
     try:
         res = capture_voice_note(

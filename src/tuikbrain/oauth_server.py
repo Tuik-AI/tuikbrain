@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import hmac
 import html
@@ -11,13 +13,17 @@ import re
 import secrets
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
+from mcp.server.auth.handlers.revoke import RevocationHandler
+from mcp.server.auth.handlers.token import TokenHandler
+from mcp.server.auth.middleware.client_auth import AuthenticationError, ClientAuthenticator
 from mcp.server.auth.provider import (
     AccessToken,
     AuthorizationCode,
@@ -25,14 +31,22 @@ from mcp.server.auth.provider import (
     AuthorizeError,
     OAuthAuthorizationServerProvider,
     RefreshToken,
+    TokenError,
     construct_redirect_uri,
 )
 from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
-from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.transport_security import (
+    DEFAULT_MAX_REQUEST_BODY_SIZE,
+    RequestBodyLimitMiddleware,
+    TransportSecuritySettings,
+)
 from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from mcp.shared.inbound import MCP_PROTOCOL_VERSION_HEADER
 from pydantic import AnyHttpUrl
+from starlette.middleware.cors import CORSMiddleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
+from starlette.routing import Route, request_response
 
 from tuikbrain.config import APP_DIR, load_env
 from tuikbrain.mcp_server import create_mcp_server
@@ -49,9 +63,13 @@ _PENDING_TXN_TTL_SECONDS = 600
 _MAX_CONSENT_ATTEMPTS = 5
 _GLOBAL_FAIL_WINDOW_SECONDS = 900
 _GLOBAL_MAX_FAILURES = 15
+_IP_FAIL_WINDOW_SECONDS = _GLOBAL_FAIL_WINDOW_SECONDS
+_IP_MAX_FAILURES = _GLOBAL_MAX_FAILURES
+_MAX_TRACKED_CLIENT_IPS = 1024
 _MAX_REGISTERED_CLIENTS = 100
 _MAX_PENDING_TXNS = 200
 _MAX_AUTH_CODES = 200
+_CLIENT_SECRET_SHA256_SCHEME = "sha256"  # noqa: S105
 _TRYCLOUDFLARE_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 
 
@@ -70,6 +88,32 @@ def normalize_public_url(url: str) -> str:
 
 def _token_digest(raw_value: str) -> str:
     return hashlib.sha256(raw_value.encode("utf-8")).hexdigest()
+
+
+def _hash_client_secret(raw_secret: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.sha256(salt + raw_secret.encode("utf-8")).hexdigest()
+    return f"{_CLIENT_SECRET_SHA256_SCHEME}${salt.hex()}${digest}"
+
+
+def _verify_client_secret_hash(candidate: str, encoded_hash: str) -> bool:
+    if not candidate or not encoded_hash:
+        return False
+    parts = encoded_hash.split("$")
+    if len(parts) == 3 and parts[0] == _CLIENT_SECRET_SHA256_SCHEME:
+        try:
+            salt = bytes.fromhex(parts[1])
+            expected = bytes.fromhex(parts[2])
+        except ValueError:
+            return False
+        actual = hashlib.sha256(salt + candidate.encode("utf-8")).digest()
+        return hmac.compare_digest(actual, expected)
+    if len(parts) == 2 and parts[0] == _CLIENT_SECRET_SHA256_SCHEME:
+        actual_hex = _token_digest(candidate)
+        return hmac.compare_digest(actual_hex.encode("ascii"), parts[1].encode("ascii"))
+    if len(parts) == 3 and parts[0] == _PBKDF2_SCHEME:
+        return _verify_passphrase_hash(candidate, encoded_hash)
+    return False
 
 
 def _hash_passphrase(passphrase: str) -> str:
@@ -190,11 +234,34 @@ class OAuthStore:
             raw = self._data["clients"].get(client_id)
         if not isinstance(raw, dict):
             return None
+        clean = {k: v for k, v in raw.items() if k != "client_secret_hash"}
         try:
-            return OAuthClientInformationFull.model_validate(raw)
+            return OAuthClientInformationFull.model_validate(clean)
         except Exception as exc:
             logger.debug("Invalid stored client %s: %s", client_id, exc)
             return None
+
+    def has_client_secret(self, client_id: str) -> bool:
+        with self._lock:
+            raw = self._data["clients"].get(client_id)
+        if not isinstance(raw, dict):
+            return False
+        return bool(raw.get("client_secret_hash") or raw.get("client_secret"))
+
+    def verify_client_secret(self, client_id: str, candidate: str) -> bool:
+        if not candidate:
+            return False
+        with self._lock:
+            raw = self._data["clients"].get(client_id)
+        if not isinstance(raw, dict):
+            return False
+        stored_hash = str(raw.get("client_secret_hash") or "")
+        if stored_hash:
+            return _verify_client_secret_hash(candidate, stored_hash)
+        legacy_secret = str(raw.get("client_secret") or "")
+        if legacy_secret:
+            return hmac.compare_digest(candidate.encode("utf-8"), legacy_secret.encode("utf-8"))
+        return False
 
     def save_client(self, client: OAuthClientInformationFull) -> None:
         if not client.client_id:
@@ -222,7 +289,11 @@ class OAuthStore:
                     clients.pop(old_cid, None)
                 if len(clients) >= _MAX_REGISTERED_CLIENTS:
                     raise ValueError("Maximum number of registered OAuth clients reached.")
-            clients[client.client_id] = client.model_dump(mode="json")
+            serialized = client.model_dump(mode="json")
+            raw_secret = serialized.pop("client_secret", None)
+            if raw_secret:
+                serialized["client_secret_hash"] = _hash_client_secret(str(raw_secret))
+            clients[client.client_id] = serialized
             self._save_locked()
 
     def ensure_static_client(
@@ -306,6 +377,33 @@ class OAuthStore:
             if exp is not None and int(exp) <= int(time.time()):
                 self._data["refresh_tokens"].pop(digest, None)
                 self._save_locked()
+                return None
+            rt = RefreshToken(
+                token=raw_token,
+                client_id=str(rec["client_id"]),
+                scopes=list(rec.get("scopes") or []),
+                expires_at=int(exp) if exp is not None else None,
+            )
+            return rt, rec.get("resource")
+
+    def consume_refresh_token(
+        self,
+        raw_token: str,
+        *,
+        client_id: str | None = None,
+    ) -> tuple[RefreshToken, str | None] | None:
+        """Atomically look up and revoke a refresh token under a single lock acquisition."""
+        digest = _token_digest(raw_token)
+        with self._lock:
+            rec = self._data["refresh_tokens"].get(digest)
+            if not isinstance(rec, dict):
+                return None
+            if client_id is not None and str(rec.get("client_id") or "") != client_id:
+                return None
+            self._data["refresh_tokens"].pop(digest, None)
+            self._save_locked()
+            exp = rec.get("expires_at")
+            if exp is not None and int(exp) <= int(time.time()):
                 return None
             rt = RefreshToken(
                 token=raw_token,
@@ -411,7 +509,8 @@ def _render_consent_html(
   <main class="card">
     <span class="badge">Tuik Brain</span>
     <h1>Authorize {safe_client}</h1>
-    <p>Enter your Tuik Brain access passphrase to let <strong>{safe_client}</strong> read and save items in your private brain.</p>
+    <p>Enter your Tuik Brain access passphrase to let <strong>{safe_client}</strong>
+      read and save items in your private brain.</p>
     <div class="box">
       <strong>Permissions:</strong> {safe_scopes}
     </div>
@@ -420,7 +519,8 @@ def _render_consent_html(
       <input type="hidden" name="txn" value="{safe_txn}" />
       <input type="hidden" name="csrf_token" value="{safe_csrf}" />
       <label for="passphrase">Access Passphrase</label>
-      <input id="passphrase" name="password" type="password" autocomplete="current-password" placeholder="e.g. abcd-efgh-ijkl-mnop" autofocus />
+      <input id="passphrase" name="password" type="password" autocomplete="current-password"
+        placeholder="e.g. abcd-efgh-ijkl-mnop" autofocus />
       <div class="actions">
         <button class="btn-secondary" type="submit" name="decision" value="deny">Deny</button>
         <button class="btn-primary" type="submit" name="decision" value="approve">Approve Access</button>
@@ -449,7 +549,7 @@ class BrainOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         self._lock = threading.RLock()
         self._pending: dict[str, _PendingConsent] = {}
         self._auth_codes: dict[str, tuple[AuthorizationCode, str]] = {}
-        self._failed_attempts: list[float] = []
+        self._failed_attempts_by_ip: dict[str, list[float]] = {}
 
     def _prune_memory(self) -> None:
         now = time.time()
@@ -460,26 +560,62 @@ class BrainOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             stale_codes = [k for k, (c, _) in self._auth_codes.items() if c.expires_at <= now]
             for k in stale_codes:
                 del self._auth_codes[k]
-            cutoff = now - _GLOBAL_FAIL_WINDOW_SECONDS
-            self._failed_attempts = [ts for ts in self._failed_attempts if ts > cutoff]
+            cutoff = now - _IP_FAIL_WINDOW_SECONDS
+            empty_ips: list[str] = []
+            for ip, attempts in self._failed_attempts_by_ip.items():
+                fresh = [ts for ts in attempts if ts > cutoff]
+                if fresh:
+                    self._failed_attempts_by_ip[ip] = fresh
+                else:
+                    empty_ips.append(ip)
+            for ip in empty_ips:
+                del self._failed_attempts_by_ip[ip]
 
-    def _is_globally_rate_limited(self) -> bool:
+    @staticmethod
+    def _client_ip(request: Request) -> str:
+        peer = (request.client.host if request.client else "") or "unknown"
+        if peer in {"127.0.0.1", "::1"}:
+            cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+            if cf_ip:
+                return cf_ip
+            xff = (request.headers.get("x-forwarded-for") or "").strip()
+            if xff:
+                parts = [p.strip() for p in xff.split(",") if p.strip()]
+                if parts:
+                    return parts[0]
+        return peer
+
+    def _is_ip_rate_limited(self, client_ip: str) -> bool:
         now = time.time()
-        cutoff = now - _GLOBAL_FAIL_WINDOW_SECONDS
+        cutoff = now - _IP_FAIL_WINDOW_SECONDS
         with self._lock:
-            self._failed_attempts = [ts for ts in self._failed_attempts if ts > cutoff]
-            return len(self._failed_attempts) >= _GLOBAL_MAX_FAILURES
+            attempts = [ts for ts in self._failed_attempts_by_ip.get(client_ip, []) if ts > cutoff]
+            if attempts:
+                self._failed_attempts_by_ip[client_ip] = attempts
+            else:
+                self._failed_attempts_by_ip.pop(client_ip, None)
+            return len(attempts) >= _IP_MAX_FAILURES
 
-    def _record_global_failure(self) -> None:
+    def _record_ip_failure(self, client_ip: str) -> None:
         now = time.time()
-        cutoff = now - _GLOBAL_FAIL_WINDOW_SECONDS
+        cutoff = now - _IP_FAIL_WINDOW_SECONDS
         with self._lock:
-            self._failed_attempts = [ts for ts in self._failed_attempts if ts > cutoff]
-            self._failed_attempts.append(now)
+            attempts = [ts for ts in self._failed_attempts_by_ip.get(client_ip, []) if ts > cutoff]
+            attempts.append(now)
+            if (
+                client_ip not in self._failed_attempts_by_ip
+                and len(self._failed_attempts_by_ip) >= _MAX_TRACKED_CLIENT_IPS
+            ):
+                oldest_ip = min(
+                    self._failed_attempts_by_ip,
+                    key=lambda ip: self._failed_attempts_by_ip[ip][-1] if self._failed_attempts_by_ip[ip] else 0.0,
+                )
+                self._failed_attempts_by_ip.pop(oldest_ip, None)
+            self._failed_attempts_by_ip[client_ip] = attempts
 
-    def _clear_global_failures(self) -> None:
+    def _clear_ip_failures(self, client_ip: str) -> None:
         with self._lock:
-            self._failed_attempts.clear()
+            self._failed_attempts_by_ip.pop(client_ip, None)
 
     def _normalize_resource(self, requested: str | None) -> str:
         if not requested or not requested.strip():
@@ -487,7 +623,10 @@ class BrainOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         cand = requested.strip().rstrip("/")
         parsed = urlparse(cand)
         issuer_parsed = urlparse(self.issuer_url)
-        if parsed.scheme.lower() != issuer_parsed.scheme.lower() or parsed.netloc.lower() != issuer_parsed.netloc.lower():
+        if (
+            parsed.scheme.lower() != issuer_parsed.scheme.lower()
+            or parsed.netloc.lower() != issuer_parsed.netloc.lower()
+        ):
             raise AuthorizeError(error="invalid_target", error_description="Unknown resource server")
         if parsed.path in {"", "/mcp"}:
             return self.resource_server_url
@@ -610,12 +749,15 @@ class BrainOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         refresh_token: RefreshToken,
         scopes: list[str],
     ) -> OAuthToken:
-        loaded = self.store.load_refresh_token(refresh_token.token)
-        resource = loaded[1] if loaded is not None and loaded[1] else self.resource_server_url
-        self.store.revoke_raw_token(refresh_token.token)
+        effective_client_id = client.client_id or refresh_token.client_id
+        consumed = self.store.consume_refresh_token(refresh_token.token, client_id=effective_client_id)
+        if consumed is None:
+            raise TokenError(error="invalid_grant", error_description="Refresh token already used or expired")
+        _rt, stored_resource = consumed
+        resource = stored_resource or self.resource_server_url
         effective_scopes = list(scopes) if scopes else list(refresh_token.scopes)
         return self._mint_token_pair(
-            client_id=client.client_id or refresh_token.client_id,
+            client_id=effective_client_id,
             scopes=effective_scopes,
             resource=resource,
             subject="owner",
@@ -735,18 +877,19 @@ class BrainOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
             )
             return RedirectResponse(redirect_to, status_code=302)
 
-        if self._is_globally_rate_limited():
+        client_ip = self._client_ip(request)
+        if self._is_ip_rate_limited(client_ip):
             return HTMLResponse(
                 "<h3>Too many failed passphrase attempts. Wait a few minutes and try again.</h3>",
                 status_code=429,
-                headers={"Retry-After": str(_GLOBAL_FAIL_WINDOW_SECONDS), "Cache-Control": "no-store"},
+                headers={"Retry-After": str(_IP_FAIL_WINDOW_SECONDS), "Cache-Control": "no-store"},
             )
 
         if not self.store.verify_passphrase(password, env_passphrase=self.env_passphrase):
-            self._record_global_failure()
+            self._record_ip_failure(client_ip)
             return self._handle_failed_passphrase(txn_id, pending)
 
-        self._clear_global_failures()
+        self._clear_ip_failures(client_ip)
         approved = self._pop_pending(txn_id)
         if approved is None:
             return HTMLResponse("<h3>Authorization session expired.</h3>", status_code=400)
@@ -779,6 +922,75 @@ class BrainOAuthProvider(OAuthAuthorizationServerProvider[AuthorizationCode, Ref
         if request.method == "GET":
             return self._handle_consent_get(request)
         return await self._handle_consent_post(request)
+
+
+class _HashedClientAuthenticator(ClientAuthenticator):
+    """ClientAuthenticator verifying OAuth client_secret against hashed values at rest."""
+
+    def __init__(self, provider: BrainOAuthProvider) -> None:
+        super().__init__(provider)
+        self._brain_provider = provider
+
+    async def authenticate_request(self, request: Request) -> OAuthClientInformationFull:
+        form_data = await request.form()
+        client_id = form_data.get("client_id")
+        if not client_id:
+            raise AuthenticationError("Missing client_id")
+        cid = str(client_id)
+
+        client = await self._brain_provider.get_client(cid)
+        if not client:
+            raise AuthenticationError("Invalid client_id")
+
+        request_client_secret: str | None = None
+        auth_header = request.headers.get("Authorization", "")
+
+        if client.token_endpoint_auth_method == "client_secret_basic":  # noqa: S105
+            if not auth_header.startswith("Basic "):
+                raise AuthenticationError("Missing or invalid Basic authentication in Authorization header")
+            try:
+                decoded = base64.b64decode(auth_header[6:]).decode("utf-8")
+                if ":" not in decoded:
+                    raise ValueError("Invalid Basic auth format")
+                basic_client_id, request_client_secret = decoded.split(":", 1)
+                basic_client_id = unquote(basic_client_id)
+                request_client_secret = unquote(request_client_secret)
+                if basic_client_id != cid:
+                    raise AuthenticationError("Client ID mismatch in Basic auth")
+            except (ValueError, UnicodeDecodeError, binascii.Error) as exc:
+                raise AuthenticationError("Invalid Basic authentication header") from exc
+        elif client.token_endpoint_auth_method == "client_secret_post":  # noqa: S105
+            raw_form_data = form_data.get("client_secret")
+            if isinstance(raw_form_data, str):
+                request_client_secret = str(raw_form_data)
+        elif client.token_endpoint_auth_method == "none":  # noqa: S105
+            request_client_secret = None
+        else:
+            raise AuthenticationError(f"Unsupported auth method: {client.token_endpoint_auth_method}")
+
+        has_secret = self._brain_provider.store.has_client_secret(cid)
+        if client.token_endpoint_auth_method != "none" and not has_secret:  # noqa: S105
+            raise AuthenticationError("Client is registered for secret-based authentication but has no stored secret")
+
+        if has_secret:
+            if not request_client_secret:
+                raise AuthenticationError("Client secret is required")
+            if not self._brain_provider.store.verify_client_secret(cid, request_client_secret):
+                raise AuthenticationError("Invalid client_secret")
+            if client.client_secret_expires_at and client.client_secret_expires_at < int(time.time()):
+                raise AuthenticationError("Client secret has expired")
+
+        return client
+
+
+def _wrap_auth_endpoint(handler_fn: Any) -> Any:
+    limited = RequestBodyLimitMiddleware(request_response(handler_fn), DEFAULT_MAX_REQUEST_BODY_SIZE)
+    return CORSMiddleware(
+        app=limited,
+        allow_origins="*",
+        allow_methods=["POST", "OPTIONS"],
+        allow_headers=[MCP_PROTOCOL_VERSION_HEADER],
+    )
 
 
 def build_http_app(
@@ -866,6 +1078,23 @@ def build_http_app(
         transport_security=transport_security,
         host=host,
     )
+    if provider is not None:
+        hashed_auth = _HashedClientAuthenticator(provider)
+        token_handler = TokenHandler(provider, hashed_auth)
+        revoke_handler = RevocationHandler(provider, hashed_auth)
+        for idx, route in enumerate(list(app.routes)):
+            if isinstance(route, Route) and route.path == "/token":
+                app.routes[idx] = Route(
+                    "/token",
+                    endpoint=_wrap_auth_endpoint(token_handler.handle),
+                    methods=["POST", "OPTIONS"],
+                )
+            elif isinstance(route, Route) and route.path == "/revoke":
+                app.routes[idx] = Route(
+                    "/revoke",
+                    endpoint=_wrap_auth_endpoint(revoke_handler.handle),
+                    methods=["POST", "OPTIONS"],
+                )
     return app, provider
 
 
@@ -878,7 +1107,7 @@ def start_cloudflared_tunnel(local_port: int, *, timeout_s: float = 25.0) -> tup
             "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/ "
             "or pass --public-url behind Caddy/Nginx/Tailscale Funnel."
         )
-    proc = subprocess.Popen(
+    proc = subprocess.Popen(  # noqa: S603
         [bin_path, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{local_port}"],
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
@@ -913,6 +1142,15 @@ def start_cloudflared_tunnel(local_port: int, *, timeout_s: float = 25.0) -> tup
     return proc, public_url
 
 
+def _should_reveal_secrets(show_secret: bool) -> bool:
+    if show_secret:
+        return True
+    try:
+        return bool(sys.stdout.isatty())
+    except Exception:
+        return False
+
+
 def _print_server_banner(
     *,
     resolved_public: str,
@@ -922,8 +1160,10 @@ def _print_server_banner(
     store_path: Path,
     static_creds: tuple[str, str] | None,
     tunnel: bool,
+    show_secret: bool = False,
 ) -> None:
     mcp_url = f"{resolved_public}/mcp"
+    reveal = _should_reveal_secrets(show_secret)
     print("\n=== Tuik Brain MCP Server Ready ===", flush=True)
     print(f"Server URL (paste into ChatGPT / Claude / Cursor): {mcp_url}", flush=True)
     if no_auth:
@@ -931,7 +1171,14 @@ def _print_server_banner(
     else:
         print("Authentication: OAuth 2.1 (PKCE + Dynamic Client Registration)", flush=True)
         if generated_passphrase:
-            print(f"Access Passphrase (save this): {generated_passphrase}", flush=True)
+            if reveal:
+                print(f"Access Passphrase (save this): {generated_passphrase}", flush=True)
+            else:
+                print(
+                    f"Access Passphrase: [hidden in non-interactive output; saved hashed in {store_path}. "
+                    "Re-run interactively or with --reset-password --show-secret to view]",
+                    flush=True,
+                )
         elif env_passphrase:
             print("Access Passphrase: using TUIKBRAIN_MCP_PASSWORD from environment", flush=True)
         else:
@@ -943,7 +1190,14 @@ def _print_server_banner(
         if static_creds:
             cid, csec = static_creds
             print(f"Static OAuth Client ID:     {cid}", flush=True)
-            print(f"Static OAuth Client Secret: {csec}", flush=True)
+            if reveal:
+                print(f"Static OAuth Client Secret: {csec}", flush=True)
+            else:
+                print(
+                    "Static OAuth Client Secret: [hidden in non-interactive output; "
+                    "pass --show-secret or run interactively to display]",
+                    flush=True,
+                )
     if tunnel:
         print("Note: --tunnel creates a temporary URL for testing. Use --public-url for permanent hosting.", flush=True)
     print("===================================\n", flush=True)
@@ -959,6 +1213,7 @@ def run_http_server(
     static_client: bool = False,
     redirect_uris: list[str] | None = None,
     no_auth: bool = False,
+    show_secret: bool = False,
 ) -> None:
     """Run the Tuik Brain Streamable HTTP MCP server with built-in OAuth 2.1."""
     import uvicorn
@@ -1008,6 +1263,7 @@ def run_http_server(
             store_path=store.path,
             static_creds=static_creds,
             tunnel=tunnel,
+            show_secret=show_secret,
         )
         uvicorn.run(
             app,

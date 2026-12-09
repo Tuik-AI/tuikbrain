@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import re
@@ -18,8 +19,12 @@ from tuikbrain.ai import (
     OpenRouterClient,
     validate_local_media_path,
 )
+from tuikbrain.billing import ProviderCreditsError
 from tuikbrain.config import BrainConfig
-from tuikbrain.connectors.creds import clear_suppression, record_suppression
+from tuikbrain.connectors.creds import (
+    clear_suppression,
+    record_suppression as _record_suppression,
+)
 from tuikbrain.db import get_conn
 from tuikbrain.indexer import (
     extract_title,
@@ -35,6 +40,11 @@ from tuikbrain.schema import load_schema
 logger = logging.getLogger(__name__)
 
 _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)]+)\)")
+
+
+def _escape_like(text: str) -> str:
+    """Escape LIKE/ILIKE wildcard characters (\\, %, _) for literal substring matching."""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 def _safe_vault_path(vault_path: Path, rel_path: str | Path) -> Path:
@@ -208,14 +218,14 @@ def resolve_page_row(
                 FROM pages
                 WHERE {deleted}(
                     LOWER(title) = LOWER(%s)
-                    OR slug LIKE '%%/' || %s
-                    OR slug LIKE '%%/' || %s
+                    OR slug LIKE '%%/' || %s ESCAPE '\\'
+                    OR slug LIKE '%%/' || %s ESCAPE '\\'
                 )
                 ORDER BY (LOWER(title) = LOWER(%s)) DESC, updated_at DESC
                 LIMIT 1
                 """
             ).format(deleted=deleted_clause),
-            (clean, clean.lower(), slug_guess, clean),
+            (clean, _escape_like(clean.lower()), _escape_like(slug_guess), clean),
         ).fetchone()
         return dict(row) if row else None
 
@@ -295,9 +305,12 @@ def _search_exact(
     eff_limit = max(1, min(limit if limit != 8 else 50, 200))
     filters = [
         "p.deleted_at IS NULL",
-        "(p.title ILIKE %s OR p.slug ILIKE %s OR p.content ILIKE %s OR p.frontmatter::text ILIKE %s)",
+        (
+            "(p.title ILIKE %s ESCAPE '\\' OR p.slug ILIKE %s ESCAPE '\\' "
+            "OR p.content ILIKE %s ESCAPE '\\' OR p.frontmatter::text ILIKE %s ESCAPE '\\')"
+        ),
     ]
-    like_pat = f"%{q_exact}%"
+    like_pat = f"%{_escape_like(q_exact)}%"
     params: list[Any] = [like_pat, like_pat, like_pat, like_pat]
     if resolved_type:
         filters.append("p.page_type = %s")
@@ -322,9 +335,9 @@ def _search_exact(
                        CASE WHEN p.media_path IS NOT NULL THEN 'image' ELSE 'text' END AS modality,
                        (
                            CASE WHEN LOWER(p.title) = LOWER(%s) THEN 3.0 ELSE 0.0 END
-                           + CASE WHEN p.title ILIKE %s THEN 2.0 ELSE 0.0 END
-                           + CASE WHEN p.slug ILIKE %s THEN 1.5 ELSE 0.0 END
-                           + CASE WHEN p.content ILIKE %s THEN 1.0 ELSE 0.0 END
+                           + CASE WHEN p.title ILIKE %s ESCAPE '\\' THEN 2.0 ELSE 0.0 END
+                           + CASE WHEN p.slug ILIKE %s ESCAPE '\\' THEN 1.5 ELSE 0.0 END
+                           + CASE WHEN p.content ILIKE %s ESCAPE '\\' THEN 1.0 ELSE 0.0 END
                        ) AS exact_score
                 FROM pages p
                 WHERE {where}
@@ -364,7 +377,7 @@ def _search_vector_arm(
     conn: Any,
     cfg: BrainConfig,
     schema: Any,
-    ai: OpenRouterClient,
+    ai: OpenRouterClient | None,
     *,
     query: str | None,
     image: str | None,
@@ -373,38 +386,57 @@ def _search_vector_arm(
     limit: int,
     rrf_k: int,
     candidates: dict[str, dict[str, Any]],
+    q_vec: list[float] | None = None,
 ) -> None:
-    q_vec = ai.embed_query(text=query, image=image)
-    filters = ["p.deleted_at IS NULL", "c.embedding IS NOT NULL"]
+    if q_vec is None:
+        if ai is None:
+            return
+        q_vec = ai.embed_query(text=query, image=image)
+
+    chunk_filters = ["c.embedding IS NOT NULL"]
     params: list[Any] = [q_vec]
-    if resolved_type:
-        filters.append("p.page_type = %s")
-        params.append(resolved_type)
     if modality:
-        filters.append("c.modality = %s")
+        chunk_filters.append("c.modality = %s")
         params.append(modality)
-    where_sql = psql.SQL(" AND ").join(psql.SQL(f) for f in filters)
-    params.extend([q_vec, max(limit * 4, 24)])
+    top_k_chunks = max(limit * 16, 128)
+    params.extend([q_vec, top_k_chunks])
+
+    page_filters = ["p.deleted_at IS NULL"]
+    if resolved_type:
+        page_filters.append("p.page_type = %s")
+        params.append(resolved_type)
+    params.append(max(limit * 4, 24))
+
+    chunk_where_sql = psql.SQL(" AND ").join(psql.SQL(f) for f in chunk_filters)
+    page_where_sql = psql.SQL(" AND ").join(psql.SQL(f) for f in page_filters)
     vec_sql = psql.SQL(
         """
+        WITH top_chunks AS (
+            SELECT c.page_id, c.modality, c.media_path, c.chunk_text,
+                   (c.embedding <=> %s::vector) AS dist
+            FROM chunks c
+            WHERE {chunk_where}
+            ORDER BY c.embedding <=> %s::vector
+            LIMIT %s
+        )
         SELECT slug, title, page_type, source_path, media_path, modality, snippet, content, dist
         FROM (
             SELECT DISTINCT ON (p.id)
                 p.slug, p.title, p.page_type, p.source_path,
-                COALESCE(c.media_path, p.media_path) AS media_path,
-                c.modality,
-                c.chunk_text AS snippet,
+                COALESCE(tc.media_path, p.media_path) AS media_path,
+                tc.modality,
+                tc.chunk_text AS snippet,
                 p.content,
-                (c.embedding <=> %s::vector) AS dist
-            FROM chunks c
-            JOIN pages p ON p.id = c.page_id
-            WHERE {where}
-            ORDER BY p.id, c.embedding <=> %s::vector
+                tc.dist
+            FROM top_chunks tc
+            JOIN pages p ON p.id = tc.page_id
+            WHERE {page_where}
+            ORDER BY p.id, tc.dist ASC
         ) sub
         ORDER BY dist ASC
         LIMIT %s
         """
-    ).format(where=where_sql)
+    ).format(chunk_where=chunk_where_sql, page_where=page_where_sql)
     vec_rows = conn.execute(vec_sql, params).fetchall()
     has_text = bool(query and query.strip())
     for rank, row in enumerate(vec_rows):
@@ -430,9 +462,9 @@ def _search_keyword_arm(
     rrf_k: int,
     candidates: dict[str, dict[str, Any]],
 ) -> None:
-    like_pat = f"%{q_clean}%"
+    like_pat = f"%{_escape_like(q_clean)}%"
     filters = ["p.deleted_at IS NULL"]
-    params: list[Any] = [q_clean, q_clean, q_clean, q_clean, like_pat]
+    params: list[Any] = [q_clean, q_clean, q_clean, q_clean, q_clean, like_pat]
     if resolved_type:
         filters.append("p.page_type = %s")
         params.append(resolved_type)
@@ -442,7 +474,7 @@ def _search_keyword_arm(
         )
         params.append(modality)
     where_sql = psql.SQL(" AND ").join(psql.SQL(f) for f in filters)
-    params.extend([q_clean, like_pat, like_pat, q_clean, like_pat, max(limit * 4, 24)])
+    params.extend([q_clean, q_clean, q_clean, like_pat, like_pat, q_clean, like_pat, max(limit * 4, 24)])
     kw_sql = psql.SQL(
         """
         SELECT
@@ -450,20 +482,26 @@ def _search_keyword_arm(
             CASE WHEN p.media_path IS NOT NULL THEN 'image' ELSE 'text' END AS modality,
             p.content,
             (
-                ts_rank_cd(p.search_tsv, websearch_to_tsquery('english', %s)) * 2.0
+                GREATEST(
+                    ts_rank_cd(p.search_tsv, websearch_to_tsquery('english', %s)),
+                    ts_rank_cd(p.search_tsv, websearch_to_tsquery('simple', %s))
+                ) * 2.0
                 + similarity(p.title, %s)
                 + CASE WHEN LOWER(p.title) = LOWER(%s) THEN 3.0 ELSE 0.0 END
                 + CASE WHEN LOWER(p.slug) = LOWER(%s) THEN 3.0 ELSE 0.0 END
-                + CASE WHEN p.content ILIKE %s THEN 0.4 ELSE 0.0 END
+                + CASE WHEN p.content ILIKE %s ESCAPE '\\' THEN 0.4 ELSE 0.0 END
             ) AS kw_score
         FROM pages p
         WHERE {where}
           AND (
             p.search_tsv @@ websearch_to_tsquery('english', %s)
-            OR p.title ILIKE %s
-            OR p.slug ILIKE %s
+            OR p.search_tsv @@ websearch_to_tsquery('simple', %s)
+            OR to_tsvector('simple', coalesce(p.title, '') || ' ' || coalesce(p.content, ''))
+               @@ websearch_to_tsquery('simple', %s)
+            OR p.title ILIKE %s ESCAPE '\\'
+            OR p.slug ILIKE %s ESCAPE '\\'
             OR similarity(p.title, %s) > 0.25
-            OR p.content ILIKE %s
+            OR p.content ILIKE %s ESCAPE '\\'
           )
         ORDER BY kw_score DESC
         LIMIT %s
@@ -474,7 +512,8 @@ def _search_keyword_arm(
         row_copy["snippet"] = _extract_literal_snippet(row["content"] or "", q_clean)
         cand = _make_candidate(cfg, candidates, row_copy)
         boost = schema.get_boost(row["page_type"])
-        exact_bonus = 0.05 if (row["title"].lower() == q_clean.lower() or row["slug"].lower() == q_clean.lower()) else 0.0
+        is_exact = row["title"].lower() == q_clean.lower() or row["slug"].lower() == q_clean.lower()
+        exact_bonus = 0.05 if is_exact else 0.0
         cand["rrf"] += boost * (1.0 / (rrf_k + rank + 1)) + exact_bonus
 
 
@@ -567,13 +606,27 @@ def search(
     ai = OpenRouterClient(cfg) if cfg.openrouter_api_key else None
     candidates: dict[str, dict[str, Any]] = {}
     rrf_k = 60
+    has_text_query = bool(query and query.strip())
+
+    q_vec: list[float] | None = None
+    if ai:
+        try:
+            q_vec = ai.embed_query(text=query, image=image)
+        except ProviderCreditsError:
+            raise
+        except Exception as exc:
+            if not has_text_query:
+                raise
+            logger.warning("Query embedding failed; falling back to keyword search: %s", exc)
+            q_vec = None
 
     with get_conn(cfg) as conn:
-        if ai:
+        if q_vec is not None:
             _search_vector_arm(
                 conn, cfg, schema, ai,
                 query=query, image=image, resolved_type=resolved_type,
                 modality=modality, limit=limit, rrf_k=rrf_k, candidates=candidates,
+                q_vec=q_vec,
             )
         if query and query.strip():
             _search_keyword_arm(
@@ -634,7 +687,8 @@ def think(
         m_line = f"\nImage: {h.media_path}" if h.media_path else ""
         d_tag = f", label: {h.disambiguation}" if h.disambiguation else ""
         evidence_blocks.append(
-            f"[{i}] {h.title} (slug: {h.slug}, type: {h.page_type}{d_tag}, score: {h.score}){m_line}{g_line}\n{h.snippet}"
+            f"[{i}] {h.title} (slug: {h.slug}, type: {h.page_type}{d_tag}, score: {h.score})"
+            f"{m_line}{g_line}\n{h.snippet}"
         )
 
     evidence_text = "\n\n---\n\n".join(evidence_blocks) if evidence_blocks else "No matching notes found."
@@ -717,10 +771,7 @@ def remember(
         title = content.strip().splitlines()[0][:60].strip("# ").strip() or "Quick Note"
         fm["title"] = title
 
-    if slug:
-        rel_slug = slug.removesuffix(".md").strip("/")
-    else:
-        rel_slug = f"{folder}/{slugify(title)}"
+    rel_slug = slug.removesuffix(".md").strip("/") if slug else f"{folder}/{slugify(title)}"
 
     dest = _safe_vault_path(cfg.vault_path, f"{rel_slug}.md")
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -729,10 +780,7 @@ def remember(
     saved_media_path: str | None = None
     if image_path:
         raw_img = Path(image_path).expanduser()
-        if not raw_img.is_absolute():
-            src_img = _safe_vault_path(cfg.vault_path, raw_img)
-        else:
-            src_img = raw_img.resolve()
+        src_img = _safe_vault_path(cfg.vault_path, raw_img) if not raw_img.is_absolute() else raw_img.resolve()
         if src_img.exists():
             src_img = validate_local_media_path(
                 src_img,
@@ -771,10 +819,8 @@ def remember(
     )
     trash_ghost = _safe_vault_path(cfg.vault_path, Path(".trash") / f"{rel_slug}.md")
     if trash_ghost.exists():
-        try:
+        with contextlib.suppress(OSError):
             trash_ghost.unlink()
-        except OSError:
-            pass
     clear_suppression(cfg, slug=rel_slug, frontmatter=fm, content=body, page_type=resolved_type)
     stats = sync_single_file(cfg, dest, embed=embed, force=True)
     return {
@@ -823,10 +869,13 @@ def edit_page(
 
     count = raw.count(old_text)
     if count == 0:
-        raise ValueError(f"Text to replace was not found in '{row['title']}'. Read the note first to verify exact wording.")
+        raise ValueError(
+            f"Text to replace was not found in '{row['title']}'. Read the note first to verify exact wording."
+        )
     if count > 1 and not replace_all:
         raise ValueError(
-            f"Text matched {count} places in '{row['title']}'. Include a little more surrounding text or set replace_all=True."
+            f"Text matched {count} places in '{row['title']}'. "
+            "Include a little more surrounding text or set replace_all=True."
         )
 
     version_id = snapshot_page_version(
@@ -934,6 +983,7 @@ def forget_page(
     slug: str,
     *,
     reason: str = "archived",
+    record_suppression: bool = True,
 ) -> dict[str, Any]:
     row = resolve_page_row(cfg, slug, include_deleted=False)
     if not row:
@@ -952,8 +1002,8 @@ def forget_page(
             parsed_fm, parsed_body = parse_markdown(raw)
             merged_fm.update(parsed_fm)
             file_body = parsed_body or file_body
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Ignoring markdown parse error while forgetting %s: %s", row["slug"], exc)
         version_id = snapshot_page_version(
             cfg,
             slug=row["slug"],
@@ -990,14 +1040,15 @@ def forget_page(
             )
         conn.commit()
 
-    record_suppression(
-        cfg,
-        slug=row["slug"],
-        page_type=str(row.get("page_type") or ""),
-        frontmatter=merged_fm,
-        content=file_body,
-        reason=reason,
-    )
+    if record_suppression:
+        _record_suppression(
+            cfg,
+            slug=row["slug"],
+            page_type=str(row.get("page_type") or ""),
+            frontmatter=merged_fm,
+            content=file_body,
+            reason=reason,
+        )
 
     return {
         "slug": row["slug"],
@@ -1006,7 +1057,7 @@ def forget_page(
         "trash_path": str(trash_path) if trash_path.exists() else None,
         "version_id": version_id,
         "restorable": True,
-        "suppressed_reingest": True,
+        "suppressed_reingest": bool(record_suppression),
     }
 
 
@@ -1056,8 +1107,8 @@ def restore_page(cfg: BrainConfig, slug: str, *, embed: bool = True) -> dict[str
             pfm, pbody = parse_markdown(dest.read_text(encoding="utf-8", errors="replace"))
             restored_fm.update(pfm)
             restored_body = pbody or restored_body
-        except Exception:
-            pass
+        except Exception as exc:
+            logger.debug("Ignoring markdown parse error while restoring %s: %s", row["slug"], exc)
     clear_suppression(
         cfg,
         slug=row["slug"],
@@ -1074,6 +1125,52 @@ def restore_page(cfg: BrainConfig, slug: str, *, embed: bool = True) -> dict[str
         "restored_from": restored_from,
         "path": str(dest),
         "indexed_pages": stats.indexed_pages,
+    }
+
+
+def clean_vault(cfg: BrainConfig, *, reason: str = "clean_brain") -> dict[str, Any]:
+    """Safely archive all active notes and open follow-ups to .trash (reversible via restore)."""
+    with get_conn(cfg) as conn:
+        rows = conn.execute(
+            "SELECT slug, title FROM pages WHERE deleted_at IS NULL ORDER BY slug"
+        ).fetchall()
+
+    archived_titles: list[str] = []
+    archived_slugs: list[str] = []
+    for row in rows:
+        slug = str(row["slug"])
+        forget_page(cfg, slug, reason=reason, record_suppression=False)
+        archived_slugs.append(slug)
+        if len(archived_titles) < 10:
+            archived_titles.append(str(row["title"] or slug))
+
+    with get_conn(cfg) as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                UPDATE open_loops
+                SET status = 'dismiss', closed_at = COALESCE(closed_at, NOW()), updated_at = NOW()
+                WHERE status = 'open'
+                """
+            )
+            dismissed_loops = int(cur.rowcount or 0)
+        conn.commit()
+
+    if not archived_slugs and dismissed_loops == 0:
+        return {
+            "status": "already_clean",
+            "archived_count": 0,
+            "dismissed_loops": 0,
+            "titles": [],
+            "restorable": True,
+        }
+
+    return {
+        "status": "cleaned",
+        "archived_count": len(archived_slugs),
+        "dismissed_loops": dismissed_loops,
+        "titles": archived_titles,
+        "restorable": True,
     }
 
 
@@ -1139,10 +1236,8 @@ def page_history(
             dest.write_text(ver["raw_markdown"], encoding="utf-8")
             trash_ghost = _safe_vault_path(cfg.vault_path, Path(".trash") / rel_path)
             if trash_ghost.exists():
-                try:
+                with contextlib.suppress(OSError):
                     trash_ghost.unlink()
-                except OSError:
-                    pass
             try:
                 rev_fm, rev_body = parse_markdown(ver["raw_markdown"])
             except Exception:
@@ -1477,8 +1572,8 @@ def _list_loops(
             filters.append("LOWER(owner) = LOWER(%s)")
             params.append(owner.strip())
         if counterparty.strip():
-            filters.append("counterparty ILIKE %s")
-            params.append(f"%{counterparty.strip()}%")
+            filters.append("counterparty ILIKE %s ESCAPE '\\'")
+            params.append(f"%{_escape_like(counterparty.strip())}%")
         if source_slug.strip():
             filters.append("source_slug = %s")
             params.append(source_slug.strip())
@@ -1490,7 +1585,8 @@ def _list_loops(
         rows = conn.execute(
             psql.SQL(
                 """
-                SELECT id, title, owner, counterparty, status, due_date, source_slug, evidence, created_at, updated_at, closed_at
+                SELECT id, title, owner, counterparty, status, due_date,
+                       source_slug, evidence, created_at, updated_at, closed_at
                 FROM open_loops
                 {where}
                 ORDER BY
@@ -1595,7 +1691,10 @@ def _add_loop(
                 VALUES (%s, %s, %s, 'open', %s, %s, 'vault-checkbox', NOW())
                 ON CONFLICT (source_slug, title) DO UPDATE SET
                     owner = EXCLUDED.owner,
-                    counterparty = CASE WHEN EXCLUDED.counterparty != '' THEN EXCLUDED.counterparty ELSE open_loops.counterparty END,
+                    counterparty = CASE
+                        WHEN EXCLUDED.counterparty != '' THEN EXCLUDED.counterparty
+                        ELSE open_loops.counterparty
+                    END,
                     due_date = CASE WHEN EXCLUDED.due_date != '' THEN EXCLUDED.due_date ELSE open_loops.due_date END,
                     status = 'open',
                     closed_at = NULL,
@@ -1646,7 +1745,8 @@ def _find_target_loops(conn: Any, *, loop_id: int, title: str, new_status: str) 
     target_rows: list[dict[str, Any]] = []
     if new_status in {"done", "dismiss"}:
         open_candidates = conn.execute(
-            "SELECT id, title, source_slug, status, closed_at FROM open_loops WHERE status = 'open' ORDER BY updated_at DESC"
+            "SELECT id, title, source_slug, status, closed_at "
+            "FROM open_loops WHERE status = 'open' ORDER BY updated_at DESC"
         ).fetchall()
         target_rows = [
             dict(r)
@@ -1658,11 +1758,11 @@ def _find_target_loops(conn: Any, *, loop_id: int, title: str, new_status: str) 
     row = conn.execute(
         """
         SELECT id, title, source_slug, status, closed_at FROM open_loops
-        WHERE title ILIKE %s
+        WHERE title ILIKE %s ESCAPE '\\'
         ORDER BY (status = 'open') DESC, updated_at DESC
         LIMIT 1
         """,
-        (f"%{q_title}%",),
+        (f"%{_escape_like(q_title)}%",),
     ).fetchone()
     return [dict(row)] if row else []
 
@@ -1692,12 +1792,14 @@ def _transition_loops(
             for trow in target_rows:
                 if new_status == "open":
                     cur.execute(
-                        "UPDATE open_loops SET status = 'open', closed_at = NULL, updated_at = NOW() WHERE id = %s RETURNING *",
+                        "UPDATE open_loops SET status = 'open', closed_at = NULL, updated_at = NOW() "
+                        "WHERE id = %s RETURNING *",
                         (trow["id"],),
                     )
                 else:
                     cur.execute(
-                        "UPDATE open_loops SET status = %s, closed_at = NOW(), updated_at = NOW() WHERE id = %s RETURNING *",
+                        "UPDATE open_loops SET status = %s, closed_at = NOW(), updated_at = NOW() "
+                        "WHERE id = %s RETURNING *",
                         (new_status, trow["id"]),
                     )
                 updated_row = cur.fetchone()

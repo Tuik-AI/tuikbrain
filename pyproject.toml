@@ -66,13 +66,8 @@ target-version = "py311"
 line-length = 120
 
 [tool.ruff.lint]
-select = ["E", "F", "B", "S", "UP", "RUF"]
+select = ["E", "F", "B", "S", "UP", "RUF", "SIM"]
 ignore = [
-    "E501",   # long prompt/template strings
-    "S101",   # assert in tests
-    "S110",   # best-effort non-fatal fallbacks
-    "S112",   # try-except-continue on best-effort connectors
-    "S603",   # explicit argv list subprocess calls
     "UP042",
     "RUF001", # intentional typographic punctuation in user copy
     "RUF002",
@@ -80,7 +75,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/*" = ["S105", "S106", "S108"]
+"tests/*" = ["E501", "S101", "S105", "S106", "S108", "S110", "S603", "SIM"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
@@ -102,6 +97,8 @@ exclude_lines = [
 
 [tool.mypy]
 python_version = "3.11"
+mypy_path = "src"
+explicit_package_bases = true
 warn_return_any = true
 warn_unused_ignores = true
 ignore_missing_imports = true

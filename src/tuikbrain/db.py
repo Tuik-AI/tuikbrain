@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import atexit
+import logging
 import threading
 import time
-from contextlib import contextmanager
 from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 import psycopg
@@ -12,6 +13,8 @@ from pgvector.psycopg import register_vector
 from psycopg.rows import dict_row
 
 from tuikbrain.config import BrainConfig
+
+logger = logging.getLogger(__name__)
 
 SCHEMA_SQL = """
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -47,7 +50,11 @@ BEGIN
     setweight(to_tsvector('english', coalesce(NEW.title, '')), 'A') ||
     setweight(to_tsvector('english', replace(coalesce(NEW.slug, ''), '/', ' ')), 'B') ||
     setweight(to_tsvector('english', coalesce(NEW.content, '')), 'C') ||
-    setweight(to_tsvector('english', coalesce(NEW.frontmatter::text, '')), 'D');
+    setweight(to_tsvector('english', coalesce(NEW.frontmatter::text, '')), 'D') ||
+    setweight(to_tsvector('simple', coalesce(NEW.title, '')), 'A') ||
+    setweight(to_tsvector('simple', replace(coalesce(NEW.slug, ''), '/', ' ')), 'B') ||
+    setweight(to_tsvector('simple', coalesce(NEW.content, '')), 'C') ||
+    setweight(to_tsvector('simple', coalesce(NEW.frontmatter::text, '')), 'D');
   RETURN NEW;
 END
 $$ LANGUAGE plpgsql;
@@ -242,47 +249,47 @@ def _open_fresh_conn(db_url: str, register_vec: bool) -> psycopg.Connection[dict
     return conn
 
 
+def _safe_close(conn: psycopg.Connection[dict[str, Any]]) -> None:
+    try:
+        conn.close()
+    except Exception as exc:
+        logger.debug("Ignoring error closing DB connection: %s", exc)
+
+
 def _checkout_conn(db_url: str, register_vec: bool) -> tuple[psycopg.Connection[dict[str, Any]], float]:
     key = (db_url, register_vec)
     now = time.monotonic()
-    with _POOL_LOCK:
-        bucket = _IDLE_CONNS.get(key) or []
-        while bucket:
+    while True:
+        with _POOL_LOCK:
+            bucket = _IDLE_CONNS.get(key)
+            if not bucket:
+                break
             conn, opened_at = bucket.pop()
-            if conn.closed or conn.broken or (now - opened_at) > _MAX_CONN_LIFESPAN_S:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+        if conn.closed or conn.broken or (now - opened_at) > _MAX_CONN_LIFESPAN_S:
+            _safe_close(conn)
+            continue
+        if (now - opened_at) > 60.0:
+            try:
+                conn.execute("SELECT 1")
+                conn.rollback()
+            except Exception as exc:
+                logger.debug("Discarding stale pooled DB connection: %s", exc)
+                _safe_close(conn)
                 continue
-            if (now - opened_at) > 60.0:
-                try:
-                    conn.execute("SELECT 1")
-                except Exception:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
-                    continue
-            return conn, opened_at
+        return conn, opened_at
     return _open_fresh_conn(db_url, register_vec), now
 
 
 def _checkin_conn(db_url: str, register_vec: bool, conn: psycopg.Connection[dict[str, Any]], opened_at: float) -> None:
     if conn.closed or conn.broken or (time.monotonic() - opened_at) > _MAX_CONN_LIFESPAN_S:
-        try:
-            conn.close()
-        except Exception:
-            pass
+        _safe_close(conn)
         return
     try:
         if conn.info.transaction_status != psycopg.pq.TransactionStatus.IDLE:
             conn.rollback()
-    except Exception:
-        try:
-            conn.close()
-        except Exception:
-            pass
+    except Exception as exc:
+        logger.debug("Discarding DB connection after rollback failure: %s", exc)
+        _safe_close(conn)
         return
     key = (db_url, register_vec)
     with _POOL_LOCK:
@@ -290,20 +297,14 @@ def _checkin_conn(db_url: str, register_vec: bool, conn: psycopg.Connection[dict
         if len(bucket) < _MAX_IDLE_PER_KEY:
             bucket.append((conn, opened_at))
             return
-    try:
-        conn.close()
-    except Exception:
-        pass
+    _safe_close(conn)
 
 
 def close_all_connections() -> None:
     with _POOL_LOCK:
         for bucket in _IDLE_CONNS.values():
             for conn, _ in bucket:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+                _safe_close(conn)
         _IDLE_CONNS.clear()
 
 
@@ -318,8 +319,8 @@ def get_conn(cfg: BrainConfig, register_vec: bool = True) -> Iterator[psycopg.Co
     except Exception:
         try:
             conn.rollback()
-        except Exception:
-            pass
+        except Exception as rb_exc:
+            logger.debug("Ignoring rollback error during exception handling: %s", rb_exc)
         raise
     finally:
         _checkin_conn(cfg.db_url, register_vec, conn, opened_at)

@@ -93,9 +93,7 @@ def is_credits_error(status_code: int | None, text: str = "") -> bool:
             return bool(_CREDIT_PATTERNS.search(err_text))
         except Exception:
             return False
-    if text and _CREDIT_PATTERNS.search(text):
-        return True
-    return False
+    return bool(text and _CREDIT_PATTERNS.search(text))
 
 
 def credits_error_payload(exc: ProviderCreditsError) -> dict[str, Any]:

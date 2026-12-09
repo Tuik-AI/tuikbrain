@@ -183,7 +183,9 @@ def _reclassify_misfiled_notes(
                     WHERE source_slug = %s
                       AND NOT EXISTS (
                           SELECT 1 FROM edges e2
-                          WHERE e2.source_slug = %s AND e2.target_slug = edges.target_slug AND e2.relation = edges.relation
+                          WHERE e2.source_slug = %s
+                            AND e2.target_slug = edges.target_slug
+                            AND e2.relation = edges.relation
                       )
                     """,
                     (new_slug, old_slug, new_slug),
@@ -194,7 +196,9 @@ def _reclassify_misfiled_notes(
                     WHERE target_slug = %s
                       AND NOT EXISTS (
                           SELECT 1 FROM edges e2
-                          WHERE e2.source_slug = edges.source_slug AND e2.target_slug = %s AND e2.relation = edges.relation
+                          WHERE e2.source_slug = edges.source_slug
+                            AND e2.target_slug = %s
+                            AND e2.relation = edges.relation
                       )
                     """,
                     (new_slug, old_slug, new_slug),
@@ -387,12 +391,18 @@ def _synthesize_dream_with_llm(
                     "content": (
                         "You are the overnight knowledge-synthesis ('dream') engine for Tuik Brain. "
                         "Analyze the recent notes and return STRICT JSON only (no prose) with these keys:\n"
-                        "1. `relationships`: list of {source_slug, target_slug, relation, evidence} between existing slugs.\n"
-                        "2. `timeline_facts`: list of {entity_slug, fact_date (YYYY-MM-DD or YYYY-MM), category (role|deal|launch|milestone|decision), summary, source_slug}.\n"
-                        "3. `contradictions`: list of {topic, old_claim, new_claim, source_slugs: [...], recommendation}.\n"
-                        "4. `open_loops`: list of {title, owner ('me'|'them'), counterparty, due_date, source_slug} clearly missed by checklists.\n"
-                        "5. `themes`: list of {title, summary, supporting_slugs: [...]} for recurring patterns worth noting.\n"
-                        "6. `reclassifications`: list of {slug, target_type, confidence (0..1), reason} ONLY for notes clearly belonging in another category (confidence >= 0.85).\n"
+                        "1. `relationships`: list of {source_slug, target_slug, relation, evidence} "
+                        "between existing slugs.\n"
+                        "2. `timeline_facts`: list of {entity_slug, fact_date (YYYY-MM-DD or YYYY-MM), "
+                        "category (role|deal|launch|milestone|decision), summary, source_slug}.\n"
+                        "3. `contradictions`: list of {topic, old_claim, new_claim, source_slugs: [...], "
+                        "recommendation}.\n"
+                        "4. `open_loops`: list of {title, owner ('me'|'them'), counterparty, due_date, "
+                        "source_slug} clearly missed by checklists.\n"
+                        "5. `themes`: list of {title, summary, supporting_slugs: [...]} "
+                        "for recurring patterns worth noting.\n"
+                        "6. `reclassifications`: list of {slug, target_type, confidence (0..1), reason} "
+                        "ONLY for notes clearly belonging in another category (confidence >= 0.85).\n"
                         "Never invent slugs that do not appear in the input. Keep every field concise and factual."
                     ),
                 },
@@ -449,6 +459,7 @@ def _write_dream_log_note(
     fm = {
         "type": "note",
         "title": f"Overnight Brain Synthesis — {today}",
+        "source": "dream",
         "origin": "dream",
         "date": today,
     }

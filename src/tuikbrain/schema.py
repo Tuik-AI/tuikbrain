@@ -421,5 +421,6 @@ def customize_brain(
             protected_sections=protected_sections,
         )
     raise ValueError(
-        f"Unknown customize action '{action}'. Use: show, add_category, update_category, remove_category, add_relation, set_enrichment_sections."
+        f"Unknown customize action '{action}'. "
+        "Use: show, add_category, update_category, remove_category, add_relation, set_enrichment_sections."
     )

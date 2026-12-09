@@ -39,6 +39,7 @@ protected_sections:
   - Assessment
   - Private Notes
   - Manual Notes
+  - Relationships
 
 # treg.to catalog endpoints used for enrichment (requires TREG_TOKEN).
 # You can swap or add any treg.to endpoint ID from https://treg.to/catalog.

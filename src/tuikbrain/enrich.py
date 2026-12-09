@@ -57,7 +57,7 @@ def load_enrichment_config(cfg: BrainConfig) -> dict[str, Any]:
             "max_cost_per_call_usd": 0.25,
             "max_enrich_per_maintain": 5,
             "sections": {},
-            "protected_sections": ["Assessment", "Private Notes"],
+            "protected_sections": ["Assessment", "Private Notes", "Manual Notes", "Relationships"],
             "providers": {},
         }
     return yaml.safe_load(cfg.enrichment_path.read_text(encoding="utf-8")) or {}
@@ -76,18 +76,58 @@ def _extract_linkedin_handle(url_or_handle: str, entity_type: str) -> str:
     return ""
 
 
+_IDENTITY_SCALAR_KEYS = (
+    "email",
+    "personal_email",
+    "phone",
+    "linkedin_url",
+    "linkedin_handle",
+    "domain",
+    "website",
+    "company",
+    "role",
+)
+
+
+def _normalize_phone_value(raw_phone: str) -> str:
+    digits = re.sub(r"\D+", "", raw_phone)
+    if not digits:
+        return ""
+    return f"+{digits}" if raw_phone.lstrip().startswith("+") else digits
+
+
+def _extract_x_handle_from_fm(fm: dict[str, Any]) -> str:
+    x_val = fm.get("x_handle") or fm.get("twitter") or fm.get("username")
+    if not (x_val and str(x_val).strip()):
+        return ""
+    cleaned_x = str(x_val).strip().lstrip("@").split("/")[-1]
+    return cleaned_x if cleaned_x and cleaned_x.lower() not in _X_RESERVED else ""
+
+
+def _infer_company_domain(fields: dict[str, Any]) -> str:
+    comp_dom = str(fields.get("domain") or fields.get("website") or "").strip().lower()
+    if comp_dom:
+        return re.sub(r"^https?://", "", comp_dom).split("/")[0].removeprefix("www.")
+    email_str = str(fields.get("email") or "")
+    if "@" in email_str:
+        edom = email_str.split("@", 1)[1].strip().lower()
+        if edom and edom not in _FREE_EMAIL_DOMAINS:
+            return edom
+    return ""
+
+
 def _clean_identity_fields(fm: dict[str, Any], title: str, entity_type: str) -> dict[str, Any]:
     fields: dict[str, Any] = {}
-    for k in ("email", "personal_email", "phone", "linkedin_url", "linkedin_handle", "domain", "website", "company", "role"):
+    for k in _IDENTITY_SCALAR_KEYS:
         v = fm.get(k)
-        if v and str(v).strip() and str(v).strip().upper() != "N/A":
-            fields[k] = str(v).strip()
+        s = str(v).strip() if v else ""
+        if s and s.upper() != "N/A":
+            fields[k] = s
 
     if fields.get("phone"):
-        raw_phone = fields["phone"]
-        digits = re.sub(r"\D+", "", raw_phone)
-        if digits:
-            fields["phone"] = f"+{digits}" if raw_phone.lstrip().startswith("+") else digits
+        norm_phone = _normalize_phone_value(fields["phone"])
+        if norm_phone:
+            fields["phone"] = norm_phone
         else:
             fields.pop("phone", None)
 
@@ -96,33 +136,19 @@ def _clean_identity_fields(fm: dict[str, Any], title: str, entity_type: str) -> 
         if lh:
             fields["linkedin_handle"] = lh
 
-    x_val = fm.get("x_handle") or fm.get("twitter") or fm.get("username")
-    if x_val and str(x_val).strip():
-        cleaned_x = str(x_val).strip().lstrip("@").split("/")[-1]
-        if cleaned_x and cleaned_x.lower() not in _X_RESERVED:
-            fields["username"] = cleaned_x
-            fields["x_handle"] = cleaned_x
+    if cleaned_x := _extract_x_handle_from_fm(fm):
+        fields["username"] = cleaned_x
+        fields["x_handle"] = cleaned_x
 
-    comp_dom = str(fields.get("domain") or fields.get("website") or "").strip().lower()
-    if comp_dom:
-        comp_dom = re.sub(r"^https?://", "", comp_dom).split("/")[0].removeprefix("www.")
-        if comp_dom:
-            fields["company_domain"] = comp_dom
-    elif "@" in str(fields.get("email") or ""):
-        edom = str(fields["email"]).split("@", 1)[1].strip().lower()
-        if edom and edom not in _FREE_EMAIL_DOMAINS:
-            fields["company_domain"] = edom
+    if comp_dom := _infer_company_domain(fields):
+        fields["company_domain"] = comp_dom
 
-    if entity_type == "person":
-        if fm.get("full_name"):
-            fields["full_name"] = str(fm["full_name"]).strip()
-        elif title:
-            fields["full_name"] = title.strip()
-    elif entity_type == "company":
-        if fm.get("name"):
-            fields["name"] = str(fm["name"]).strip()
-        elif title:
-            fields["name"] = title.strip()
+    name_key = {"person": ("full_name", "full_name"), "company": ("name", "name")}.get(entity_type)
+    if name_key:
+        fm_key, out_key = name_key
+        resolved_name = str(fm.get(fm_key) or title or "").strip()
+        if resolved_name:
+            fields[out_key] = resolved_name
     return fields
 
 
@@ -199,6 +225,64 @@ def _extract_returned_name(payload: dict[str, Any], inner: dict[str, Any]) -> st
     return ""
 
 
+def _extract_treg_inner(payload: dict[str, Any]) -> dict[str, Any]:
+    out = payload.get("output")
+    if isinstance(out, dict):
+        return out
+    data = payload.get("data")
+    if isinstance(data, dict):
+        return data
+    return payload
+
+
+def _check_treg_person_company_anchor(
+    flat: str,
+    identities: dict[str, Any],
+) -> tuple[bool, str]:
+    has_strong_person_anchor = any(
+        identities.get(k) for k in ("email", "linkedin_url", "x_handle", "phone")
+    )
+    if identities.get("company") and not has_strong_person_anchor:
+        co_stem = _norm_stem(str(identities["company"]))
+        if co_stem and co_stem not in _norm_stem(flat):
+            return False, f"candidate did not reference company '{identities['company']}'"
+    return True, "ok"
+
+
+def _check_treg_company_domain(
+    payload: dict[str, Any],
+    inner: dict[str, Any],
+    identities: dict[str, Any],
+) -> tuple[bool, str]:
+    known_dom = str(identities.get("company_domain") or identities.get("domain") or "").lower().removeprefix("www.")
+    if known_dom and not identities.get("linkedin_url"):
+        ret_dom = str(
+            inner.get("domain") or inner.get("website") or payload.get("domain") or payload.get("website") or ""
+        ).lower()
+        if ret_dom and known_dom not in ret_dom:
+            return False, f"returned domain '{ret_dom}' did not match '{known_dom}'"
+    return True, "ok"
+
+
+def _check_treg_anchor_consistency(
+    payload: dict[str, Any],
+    inner: dict[str, Any],
+    flat: str,
+    title: str,
+    identities: dict[str, Any],
+    page_type: str,
+) -> tuple[bool, str]:
+    returned_name = _extract_returned_name(payload, inner)
+    title_tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9]{2,}", title)]
+    if returned_name and title_tokens and not any(tok in returned_name.lower() for tok in title_tokens):
+        return False, f"returned name '{returned_name}' did not match '{title}'"
+    if page_type == "person":
+        return _check_treg_person_company_anchor(flat, identities)
+    if page_type == "company":
+        return _check_treg_company_domain(payload, inner, identities)
+    return True, "ok"
+
+
 def _verify_treg_match(
     payload: Any,
     title: str,
@@ -209,47 +293,40 @@ def _verify_treg_match(
     if not isinstance(payload, dict) or not payload:
         return False, "empty response"
 
-    inner = (
-        payload["output"]
-        if isinstance(payload.get("output"), dict)
-        else (payload["data"] if isinstance(payload.get("data"), dict) else payload)
-    )
+    inner = _extract_treg_inner(payload)
     if isinstance(inner.get("people"), list) and not inner.get("people"):
         return False, "empty people search result"
-    if isinstance(payload.get("output"), dict) and payload.get("_treg"):
-        if not any(v not in (None, "", [], {}) for v in inner.values()):
-            return False, "empty treg miss"
+    if (
+        isinstance(payload.get("output"), dict)
+        and payload.get("_treg")
+        and not any(v not in (None, "", [], {}) for v in inner.values())
+    ):
+        return False, "empty treg miss"
 
     flat = _flatten_strings(payload).lower()
     if not flat.strip():
         return False, "empty payload text"
 
-    returned_name = _extract_returned_name(payload, inner)
-    title_tokens = [t.lower() for t in re.findall(r"[A-Za-z0-9]{2,}", title)]
-    if returned_name and title_tokens and not any(tok in returned_name.lower() for tok in title_tokens):
-        return False, f"returned name '{returned_name}' did not match '{title}'"
-
-    has_strong_person_anchor = any(
-        identities.get(k) for k in ("email", "linkedin_url", "x_handle", "phone")
-    )
-    if page_type == "person" and identities.get("company") and not has_strong_person_anchor:
-        co_stem = _norm_stem(str(identities["company"]))
-        if co_stem and co_stem not in _norm_stem(flat):
-            return False, f"candidate did not reference company '{identities['company']}'"
-
-    known_dom = str(identities.get("company_domain") or identities.get("domain") or "").lower().removeprefix("www.")
-    if known_dom and page_type == "company" and not identities.get("linkedin_url"):
-        ret_dom = str(
-            inner.get("domain") or inner.get("website") or payload.get("domain") or payload.get("website") or ""
-        ).lower()
-        if ret_dom and known_dom not in ret_dom:
-            return False, f"returned domain '{ret_dom}' did not match '{known_dom}'"
-
-    return True, "ok"
+    return _check_treg_anchor_consistency(payload, inner, flat, title, identities, page_type)
 
 
 _GITHUB_PROFILE_RE = re.compile(r"https?://(?:www\.)?github\.com/([A-Za-z0-9\-]{1,39})(?:[/?#\s\"']|$)", re.IGNORECASE)
-_GITHUB_RESERVED = {"features", "enterprise", "topics", "collections", "trending", "events", "sponsors", "login", "signup", "pricing", "about", "orgs", "apps", "marketplace"}
+_GITHUB_RESERVED = {
+    "features",
+    "enterprise",
+    "topics",
+    "collections",
+    "trending",
+    "events",
+    "sponsors",
+    "login",
+    "signup",
+    "pricing",
+    "about",
+    "orgs",
+    "apps",
+    "marketplace",
+}
 
 
 def _treg_candidate_dicts(payload: Any) -> list[dict[str, Any]]:
@@ -307,36 +384,58 @@ def _extract_emails_from_obj(obj: dict[str, Any], found: dict[str, str]) -> None
                 break
 
 
-def _extract_verified_handles_from_treg(
-    payload: Any,
-    page_type: str,
-) -> dict[str, str]:
+def _extract_social_handles_from_text(text: str, page_type: str) -> dict[str, str]:
     found: dict[str, str] = {}
-    flat = _flatten_strings(payload)
     li_pat = _LINKEDIN_COMPANY_RE if page_type == "company" else _LINKEDIN_PERSON_RE
-    if m_li := li_pat.search(flat):
+    if m_li := li_pat.search(text):
         handle = m_li.group(1).strip("/")
         kind = "company" if page_type == "company" else "in"
         found["linkedin_url"] = f"https://www.linkedin.com/{kind}/{handle}"
         found["linkedin_handle"] = handle.lower()
+    if page_type == "person":
+        for m_x in _X_PROFILE_RE.finditer(text):
+            if m_x.group(1).lower() not in _X_RESERVED:
+                found["x_handle"] = m_x.group(1)
+                break
+    return found
+
+
+def _extract_verified_handles_from_treg(
+    payload: Any,
+    page_type: str,
+) -> dict[str, str]:
+    flat = _flatten_strings(payload)
+    found = _extract_social_handles_from_text(flat, page_type)
     if page_type != "person":
         return found
 
-    for m_x in _X_PROFILE_RE.finditer(flat):
-        if m_x.group(1).lower() not in _X_RESERVED:
-            found["x_handle"] = m_x.group(1)
-            break
     for m_gh in _GITHUB_PROFILE_RE.finditer(flat):
         if m_gh.group(1).lower() not in _GITHUB_RESERVED:
             found["github_url"] = f"https://github.com/{m_gh.group(1)}"
             break
 
     for obj in _treg_candidate_dicts(payload):
-        if not found.get("phone"):
-            if phone := _extract_phone_from_obj(obj):
-                found["phone"] = phone
+        if not found.get("phone") and (phone := _extract_phone_from_obj(obj)):
+            found["phone"] = phone
         _extract_emails_from_obj(obj, found)
     return found
+
+
+def _collect_web_research_anchors(identities: dict[str, Any]) -> list[str]:
+    anchors: list[str] = []
+    if identities.get("company"):
+        anchors.append(_norm_stem(str(identities["company"])))
+    if identities.get("domain"):
+        anchors.append(str(identities["domain"]).lower().removeprefix("www."))
+    for key in ("website", "linkedin_handle", "x_handle"):
+        if identities.get(key):
+            anchors.append(str(identities[key]).lower())
+    email = str(identities.get("email") or "").lower()
+    if "@" in email:
+        edom = email.split("@", 1)[1]
+        if edom not in _FREE_EMAIL_DOMAINS:
+            anchors.append(edom.split(".")[0])
+    return [a for a in anchors if len(a) >= 3]
 
 
 def _verify_and_extract_web_research(
@@ -362,43 +461,13 @@ def _verify_and_extract_web_research(
     if title_tokens and not any(tok in combined_low for tok in title_tokens):
         return False, {}, f"web results did not mention '{title}'"
 
-    anchors: list[str] = []
-    if identities.get("company"):
-        anchors.append(_norm_stem(str(identities["company"])))
-    if identities.get("domain"):
-        anchors.append(str(identities["domain"]).lower().removeprefix("www."))
-    if identities.get("website"):
-        anchors.append(str(identities["website"]).lower())
-    if identities.get("linkedin_handle"):
-        anchors.append(str(identities["linkedin_handle"]).lower())
-    if identities.get("x_handle"):
-        anchors.append(str(identities["x_handle"]).lower())
-    email = str(identities.get("email") or "").lower()
-    if "@" in email:
-        edom = email.split("@", 1)[1]
-        if edom not in _FREE_EMAIL_DOMAINS:
-            anchors.append(edom.split(".")[0])
-
-    anchors = [a for a in anchors if len(a) >= 3]
+    anchors = _collect_web_research_anchors(identities)
     if anchors:
         norm_comb = _norm_stem(combined)
         if not any((a in combined_low or a in norm_comb) for a in anchors):
             return False, {}, "web results did not match entity anchors (prevented false positive)"
 
-    discovered: dict[str, str] = {}
-    li_pat = _LINKEDIN_COMPANY_RE if page_type == "company" else _LINKEDIN_PERSON_RE
-    m_li = li_pat.search(combined)
-    if m_li:
-        handle = m_li.group(1).strip("/")
-        kind = "company" if page_type == "company" else "in"
-        discovered["linkedin_url"] = f"https://www.linkedin.com/{kind}/{handle}"
-        discovered["linkedin_handle"] = handle.lower()
-    if page_type == "person":
-        for m_x in _X_PROFILE_RE.finditer(combined):
-            xh = m_x.group(1)
-            if xh.lower() not in _X_RESERVED:
-                discovered["x_handle"] = xh
-                break
+    discovered = _extract_social_handles_from_text(combined, page_type)
     return True, discovered, "ok"
 
 
@@ -464,9 +533,7 @@ def _should_run_treg_spec(
     if when_missing and not any(not identities.get(k) for k in when_missing):
         return False
     req_any = spec.get("requires_any") or []
-    if req_any and not any(k in identities for k in req_any):
-        return False
-    return True
+    return not req_any or any(k in identities for k in req_any)
 
 
 def _build_treg_request_body(spec: dict[str, Any], identities: dict[str, Any]) -> dict[str, Any]:
@@ -501,9 +568,8 @@ def _build_treg_request_body(spec: dict[str, Any], identities: dict[str, Any]) -
         for k in ("linkedin_url", "linkedin_handle", "email"):
             if k in identities:
                 req_body[k] = identities[k]
-    elif endpoint == "treg.people.identity.resolve":
-        if identities.get("email"):
-            req_body = {"email": identities["email"]}
+    elif endpoint == "treg.people.identity.resolve" and identities.get("email"):
+        req_body = {"email": identities["email"]}
 
     if spec.get("extra_body"):
         req_body.update(spec["extra_body"])
@@ -800,6 +866,135 @@ def _record_raw_enrichment_row(
         conn.commit()
 
 
+def _load_entity_brain_context(
+    cfg: BrainConfig,
+    slug: str,
+    title: str,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    with get_conn(cfg) as conn:
+        ensure_timeline_table(conn)
+        mentions = conn.execute(
+            """
+            SELECT slug, title, page_type, LEFT(content, 500) AS snippet
+            FROM pages
+            WHERE deleted_at IS NULL AND slug != %s
+              AND (content ILIKE '%%' || %s || '%%' OR frontmatter::text ILIKE '%%' || %s || '%%')
+            ORDER BY updated_at DESC
+            LIMIT 8
+            """,
+            (slug, title, slug),
+        ).fetchall()
+        edges = conn.execute(
+            "SELECT source_slug, target_slug, relation FROM edges WHERE source_slug = %s OR target_slug = %s",
+            (slug, slug),
+        ).fetchall()
+        timeline_rows = conn.execute(
+            """
+            SELECT fact_date, category, summary, source_slug
+            FROM timeline_facts
+            WHERE entity_slug = %s
+            ORDER BY fact_date DESC, id DESC
+            LIMIT 15
+            """,
+            (slug,),
+        ).fetchall()
+    return [dict(m) for m in mentions], [dict(e) for e in edges], [dict(t) for t in timeline_rows]
+
+
+def _infer_company_from_edges(slug: str, edges: list[dict[str, Any]]) -> str:
+    for edge in edges:
+        if edge.get("source_slug") == slug and edge.get("relation") == "works_at":
+            return str(edge.get("target_slug") or "").split("/")[-1].replace("-", " ").title()
+    return ""
+
+
+def _synthesize_enrichment_markdown(
+    ai: OpenRouterClient,
+    ecfg: dict[str, Any],
+    page_type: str,
+    prompt_payload: dict[str, Any],
+) -> str:
+    sections_cfg = (ecfg.get("sections") or {}).get(page_type) or [
+        {"name": "Summary", "guidance": "Concise synthesis of who/what this entity is."},
+        {"name": "Key Signals", "guidance": "Notable facts, activity, and relationships."},
+    ]
+    section_instructions = "\n".join(
+        f"- ## {s['name']}: {s.get('guidance', '')}" for s in sections_cfg
+    )
+    return ai.chat(
+        [
+            {
+                "role": "system",
+                "content": (
+                    "You are the contact & company enrichment synthesizer for Tuik Brain. "
+                    "Produce clean Markdown using ONLY the requested `## <Section>` headings in exact order. "
+                    "Cite slugs like [meetings/2026-11-10-sync] where helpful. "
+                    "Never invent facts not supported by the data; mark missing areas briefly as unknown. "
+                    "Do NOT include a top `# Title` heading and do NOT generate protected sections like Assessment."
+                ),
+            },
+            {
+                "role": "user",
+                "content": (
+                    f"Required sections:\n{section_instructions}\n\n"
+                    f"Data:\n{json.dumps(prompt_payload, indent=2, default=str)[:18000]}"
+                ),
+            },
+        ],
+        role="enrich",
+        temperature=0.2,
+        max_tokens=4000,
+        reasoning_effort="low",
+    )
+
+
+def _persist_enriched_entity(
+    cfg: BrainConfig,
+    *,
+    slug: str,
+    title: str,
+    page_type: str,
+    file_path: Path,
+    fm: dict[str, Any],
+    old_raw: str,
+    synthesized: str,
+    protected_names: list[str],
+    preserved_protected: dict[str, str],
+) -> None:
+    if old_raw.strip():
+        snapshot_page_version(
+            cfg, slug=slug, title=title, page_type=page_type, raw_markdown=old_raw, reason="pre-enrich"
+        )
+
+    fm["type"] = page_type
+    fm["title"] = title
+    fm["last_enriched_at"] = datetime.now(UTC).isoformat()
+
+    parts = [f"# {title}", "", synthesized.strip()]
+    for pname in protected_names:
+        if pname in preserved_protected:
+            parts.extend(["", preserved_protected[pname]])
+
+    file_path.parent.mkdir(parents=True, exist_ok=True)
+    file_path.write_text(serialize_markdown(fm, "\n".join(parts) + "\n"), encoding="utf-8")
+
+    sync_single_file(cfg, file_path, embed=True, force=True)
+    with get_conn(cfg) as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE pages SET last_enriched_at = NOW() WHERE slug = %s", (slug,))
+        conn.commit()
+
+
+def _credits_exhausted_fields(warnings: list[str]) -> dict[str, Any]:
+    if not any("CREDITS_EXHAUSTED:" in str(w) for w in warnings):
+        return {}
+    return {
+        "treg_credits_exhausted": True,
+        "treg_topup_url": TREG_TOPUP_URL,
+        "credits_notice": credits_message("treg"),
+    }
+
+
 def enrich_entity(
     cfg: BrainConfig,
     slug_or_name: str,
@@ -832,58 +1027,25 @@ def enrich_entity(
                 "cooldown_days": cooldown_days,
             }
 
-    for key, val in (
-        ("email", email),
-        ("phone", phone),
-        ("linkedin_url", linkedin_url),
-        ("x_handle", x_handle.lstrip("@") if x_handle else None),
-        ("domain", domain),
-        ("company", company),
-    ):
-        if val:
-            fm[key] = val
+    overrides = {
+        "email": email,
+        "phone": phone,
+        "linkedin_url": linkedin_url,
+        "x_handle": x_handle.lstrip("@") if x_handle else None,
+        "domain": domain,
+        "company": company,
+    }
+    fm.update({k: v for k, v in overrides.items() if v})
 
-    with get_conn(cfg) as conn:
-        ensure_timeline_table(conn)
-        mentions = conn.execute(
-            """
-            SELECT slug, title, page_type, LEFT(content, 500) AS snippet
-            FROM pages
-            WHERE deleted_at IS NULL AND slug != %s
-              AND (content ILIKE '%%' || %s || '%%' OR frontmatter::text ILIKE '%%' || %s || '%%')
-            ORDER BY updated_at DESC
-            LIMIT 8
-            """,
-            (slug, title, slug),
-        ).fetchall()
-        edges = conn.execute(
-            "SELECT source_slug, target_slug, relation FROM edges WHERE source_slug = %s OR target_slug = %s",
-            (slug, slug),
-        ).fetchall()
-        timeline_rows = conn.execute(
-            """
-            SELECT fact_date, category, summary, source_slug
-            FROM timeline_facts
-            WHERE entity_slug = %s
-            ORDER BY fact_date DESC, id DESC
-            LIMIT 15
-            """,
-            (slug,),
-        ).fetchall()
-
-    if page_type == "person" and not fm.get("company"):
-        for e in edges:
-            if e.get("source_slug") == slug and e.get("relation") == "works_at":
-                co_name = str(e.get("target_slug") or "").split("/")[-1].replace("-", " ").title()
-                if co_name:
-                    fm["company"] = co_name
-                break
+    mentions, edges, timeline_rows = _load_entity_brain_context(cfg, slug, title)
+    if page_type == "person" and not fm.get("company") and (co_name := _infer_company_from_edges(slug, edges)):
+        fm["company"] = co_name
 
     identities = _clean_identity_fields(fm, title, page_type)
     provider_specs = (ecfg.get("providers") or {}).get(page_type) or []
     ai = OpenRouterClient(cfg)
     anchor_ok, anchor_reason = _has_disambiguating_anchor(
-        page_type, title, identities, fm, [dict(e) for e in edges], [dict(m) for m in mentions]
+        page_type, title, identities, fm, edges, mentions
     )
     enabled_opt_ins = _enabled_opt_ins(
         include_phone=include_phone,
@@ -906,91 +1068,52 @@ def enrich_entity(
             enabled_opt_ins=enabled_opt_ins, max_cost=max_cost,
             web_prompt_suffix=(
                 "Verify the result matches ALL provided anchors (especially company/domain). "
-                "If multiple people/companies share this name and you cannot confirm the match, reply ONLY with NO_CONFIRMED_MATCH. "
+                "If multiple people/companies share this name and you cannot confirm the match, "
+                "reply ONLY with NO_CONFIRMED_MATCH. "
                 "Otherwise provide official LinkedIn profile URL, X/Twitter profile URL if public, "
-                "current role/company, what they are building, public posts/theses, notable launches or deals, and career trajectory."
+                "current role/company, what they are building, public posts/theses, "
+                "notable launches or deals, and career trajectory."
             ),
             web_max_tokens=2000,
             web_reject_prefix="Web research skipped/rejected",
             web_unavailable_prefix="Web research unavailable",
             no_treg_warning="External enrichment unavailable; synthesizing from existing brain context only.",
-            on_treg_record=lambda ep, payload, cost: _record_raw_enrichment_row(cfg, slug, "treg.to", ep, payload, cost),
-            on_web_record=lambda raw_web: _record_raw_enrichment_row(cfg, slug, "web_research", "openrouter.web", raw_web, 0.0),
+            on_treg_record=lambda ep, payload, cost: _record_raw_enrichment_row(
+                cfg, slug, "treg.to", ep, payload, cost
+            ),
+            on_web_record=lambda raw_web: _record_raw_enrichment_row(
+                cfg, slug, "web_research", "openrouter.web", raw_web, 0.0
+            ),
         )
         enrichment_sources.extend(extra_sources)
 
     protected_names = list(ecfg.get("protected_sections") or ["Assessment", "Private Notes"])
     existing_unprotected, preserved_protected = _split_protected_sections(body, protected_names)
 
-    sections_cfg = (ecfg.get("sections") or {}).get(page_type) or [
-        {"name": "Summary", "guidance": "Concise synthesis of who/what this entity is."},
-        {"name": "Key Signals", "guidance": "Notable facts, activity, and relationships."},
-    ]
-    section_instructions = "\n".join(
-        f"- ## {s['name']}: {s.get('guidance', '')}" for s in sections_cfg
-    )
-
     prompt_payload = {
         "entity": {"slug": slug, "title": title, "type": page_type, "frontmatter": fm},
         "treg_enrichment": treg_results,
         "web_research": web_research_data,
-        "timeline_facts": [dict(t) for t in timeline_rows],
-        "brain_mentions": [dict(m) for m in mentions],
-        "graph_edges": [dict(e) for e in edges],
+        "timeline_facts": timeline_rows,
+        "brain_mentions": mentions,
+        "graph_edges": edges,
         "existing_notes": existing_unprotected[:3000],
     }
-
-    synthesized = ai.chat(
-        [
-            {
-                "role": "system",
-                "content": (
-                    "You are the contact & company enrichment synthesizer for Tuik Brain. "
-                    "Produce clean Markdown using ONLY the requested `## <Section>` headings in exact order. "
-                    "Cite slugs like [meetings/2026-11-10-sync] where helpful. "
-                    "Never invent facts not supported by the data; mark missing areas briefly as unknown. "
-                    "Do NOT include a top `# Title` heading and do NOT generate protected sections like Assessment."
-                ),
-            },
-            {
-                "role": "user",
-                "content": (
-                    f"Required sections:\n{section_instructions}\n\n"
-                    f"Data:\n{json.dumps(prompt_payload, indent=2, default=str)[:18000]}"
-                ),
-            },
-        ],
-        role="enrich",
-        temperature=0.2,
-        max_tokens=4000,
-        reasoning_effort="low",
+    synthesized = _synthesize_enrichment_markdown(ai, ecfg, page_type, prompt_payload)
+    _persist_enriched_entity(
+        cfg,
+        slug=slug,
+        title=title,
+        page_type=page_type,
+        file_path=file_path,
+        fm=fm,
+        old_raw=old_raw,
+        synthesized=synthesized,
+        protected_names=protected_names,
+        preserved_protected=preserved_protected,
     )
 
-    if old_raw.strip():
-        snapshot_page_version(
-            cfg, slug=slug, title=title, page_type=page_type, raw_markdown=old_raw, reason="pre-enrich"
-        )
-
-    fm["type"] = page_type
-    fm["title"] = title
-    fm["last_enriched_at"] = datetime.now(UTC).isoformat()
-
-    parts = [f"# {title}", "", synthesized.strip()]
-    for pname in protected_names:
-        if pname in preserved_protected:
-            parts.extend(["", preserved_protected[pname]])
-
-    file_path.parent.mkdir(parents=True, exist_ok=True)
-    file_path.write_text(serialize_markdown(fm, "\n".join(parts) + "\n"), encoding="utf-8")
-
-    sync_single_file(cfg, file_path, embed=True, force=True)
-    with get_conn(cfg) as conn:
-        with conn.cursor() as cur:
-            cur.execute("UPDATE pages SET last_enriched_at = NOW() WHERE slug = %s", (slug,))
-        conn.commit()
-
-    treg_credits_out = any("CREDITS_EXHAUSTED:" in str(w) for w in warnings)
-    out: dict[str, Any] = {
+    return {
         "slug": slug,
         "status": "enriched",
         "model": cfg.models.enrich,
@@ -1001,12 +1124,8 @@ def enrich_entity(
         "treg_cost_usd": round(total_cost, 6),
         "warnings": warnings,
         "path": str(file_path),
+        **_credits_exhausted_fields(warnings),
     }
-    if treg_credits_out:
-        out["treg_credits_exhausted"] = True
-        out["treg_topup_url"] = TREG_TOPUP_URL
-        out["credits_notice"] = credits_message("treg")
-    return out
 
 
 def suggest_enrichment_candidates(
@@ -1091,7 +1210,8 @@ def suggest_enrichment_candidates(
             else:
                 readiness = "needs_hint"
                 strategy = (
-                    "Missing a company, work email, or LinkedIn link — share one hint first so I don't match the wrong person."
+                    "Missing a company, work email, or LinkedIn link — "
+                    "share one hint first so I don't match the wrong person."
                 )
         else:
             if identities.get("linkedin_url") or identities.get("domain") or identities.get("website"):
@@ -1170,6 +1290,51 @@ def format_enrichment_candidates_markdown(data: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
+def _build_lookup_frontmatter(
+    page_type: str,
+    title: str,
+    raw_fields: dict[str, str | None],
+) -> dict[str, Any]:
+    fm: dict[str, Any] = {"type": page_type, "title": title}
+    for key, raw_val in raw_fields.items():
+        val = raw_val.strip() if raw_val else ""
+        if key == "x_handle":
+            val = val.lstrip("@")
+        if val:
+            fm[key] = val
+    return fm
+
+
+def _run_unanchored_web_lookup(
+    ai: OpenRouterClient,
+    *,
+    title: str,
+    page_type: str,
+    identities: dict[str, Any],
+    sources: list[str],
+    warnings: list[str],
+) -> dict[str, Any] | None:
+    q = (
+        f"Find the top public LinkedIn profile candidates for the {page_type} '{title}'. "
+        "If there is one unmistakable well-known match, provide their LinkedIn URL, role, and company. "
+        "If multiple people share this name, list the top 2-3 distinct candidates "
+        "(Name — Role at Company — LinkedIn URL) so the user can confirm which one they meant."
+    )
+    try:
+        raw_web = ai.web_research(q, max_results=5, max_tokens=1200)
+        if raw_web and raw_web.get("summary"):
+            sources.append("web_candidates")
+            _, web_handles, _ = _verify_and_extract_web_research(raw_web, title, identities, page_type)
+            li_urls = _LINKEDIN_PERSON_RE.findall(str(raw_web.get("summary") or ""))
+            if len({u.lower() for u in li_urls}) == 1 and web_handles.get("linkedin_url"):
+                identities["linkedin_url"] = web_handles["linkedin_url"]
+                identities["linkedin_handle"] = web_handles["linkedin_handle"]
+            return raw_web
+    except Exception as exc:
+        warnings.append(f"Web lookup unavailable: {exc}")
+    return None
+
+
 def lookup_contact(
     cfg: BrainConfig,
     name: str,
@@ -1189,22 +1354,23 @@ def lookup_contact(
     """Look up a person or company profile/LinkedIn/X on demand without saving to the Second Brain."""
     ecfg = load_enrichment_config(cfg)
     max_cost = float(ecfg.get("max_cost_per_call_usd", 0.25))
-    page_type = "company" if category == "company" or (domain and not email and not company and category != "person") else "person"
+    is_company = category == "company" or bool(domain and not email and not company and category != "person")
+    page_type = "company" if is_company else "person"
     title = name.strip()
 
-    fm: dict[str, Any] = {"type": page_type, "title": title}
-    for key, val in (
-        ("email", email.strip() if email else None),
-        ("phone", phone.strip() if phone else None),
-        ("linkedin_url", linkedin_url.strip() if linkedin_url else None),
-        ("x_handle", x_handle.strip().lstrip("@") if x_handle else None),
-        ("domain", domain.strip() if domain else None),
-        ("company", company.strip() if company else None),
-        ("role", role.strip() if role else None),
-    ):
-        if val:
-            fm[key] = val
-
+    fm = _build_lookup_frontmatter(
+        page_type,
+        title,
+        {
+            "email": email,
+            "phone": phone,
+            "linkedin_url": linkedin_url,
+            "x_handle": x_handle,
+            "domain": domain,
+            "company": company,
+            "role": role,
+        },
+    )
     identities = _clean_identity_fields(fm, title, page_type)
     provider_specs = (ecfg.get("providers") or {}).get(page_type) or []
     anchor_ok, anchor_kind = _has_disambiguating_anchor(page_type, title, identities, fm, [], [])
@@ -1228,32 +1394,19 @@ def lookup_contact(
             enabled_opt_ins=enabled_opt_ins, max_cost=max_cost,
             web_prompt_suffix=(
                 "Verify results match ALL provided anchors (especially company/domain). "
-                "If multiple people/companies share this name and you cannot confirm the match, reply ONLY with NO_CONFIRMED_MATCH. "
-                "Otherwise include official LinkedIn URL, X/Twitter URL if public, current role & company, and recent focus."
+                "If multiple people/companies share this name and you cannot confirm the match, "
+                "reply ONLY with NO_CONFIRMED_MATCH. "
+                "Otherwise include official LinkedIn URL, X/Twitter URL if public, "
+                "current role & company, and recent focus."
             ),
             web_max_tokens=1500,
             web_reject_prefix="Web lookup skipped/rejected",
             web_unavailable_prefix="Web lookup unavailable",
         )
     elif cfg.openrouter_api_key:
-        q = (
-            f"Find the top public LinkedIn profile candidates for the {page_type} '{title}'. "
-            "If there is one unmistakable well-known match, provide their LinkedIn URL, role, and company. "
-            "If multiple people share this name, list the top 2-3 distinct candidates (Name — Role at Company — LinkedIn URL) "
-            "so the user can confirm which one they meant."
+        web_research_data = _run_unanchored_web_lookup(
+            ai, title=title, page_type=page_type, identities=identities, sources=sources, warnings=warnings
         )
-        try:
-            raw_web = ai.web_research(q, max_results=5, max_tokens=1200)
-            if raw_web and raw_web.get("summary"):
-                web_research_data = raw_web
-                sources.append("web_candidates")
-                _, web_handles, _ = _verify_and_extract_web_research(raw_web, title, identities, page_type)
-                li_urls = _LINKEDIN_PERSON_RE.findall(str(raw_web.get("summary") or ""))
-                if len({u.lower() for u in li_urls}) == 1 and web_handles.get("linkedin_url"):
-                    identities["linkedin_url"] = web_handles["linkedin_url"]
-                    identities["linkedin_handle"] = web_handles["linkedin_handle"]
-        except Exception as exc:
-            warnings.append(f"Web lookup unavailable: {exc}")
     else:
         warnings.append("Add a company name, work email, or OpenRouter key to look up unanchored names.")
 
@@ -1278,15 +1431,7 @@ def lookup_contact(
         "web_citations": (web_research_data or {}).get("citations") or [],
         "treg_cost_usd": round(total_cost, 6),
         "warnings": warnings,
-        **(
-            {
-                "treg_credits_exhausted": True,
-                "treg_topup_url": TREG_TOPUP_URL,
-                "credits_notice": credits_message("treg"),
-            }
-            if any("CREDITS_EXHAUSTED:" in str(w) for w in warnings)
-            else {}
-        ),
+        **_credits_exhausted_fields(warnings),
     }
 
 

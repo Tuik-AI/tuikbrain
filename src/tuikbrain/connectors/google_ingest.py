@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hmac
 import html
 import json
 import logging
@@ -42,8 +43,9 @@ GOOGLE_SCOPES = [
     "https://www.googleapis.com/auth/contacts.readonly",
     "https://www.googleapis.com/auth/contacts.other.readonly",
 ]
-DEFAULT_REDIRECT_PORT = 41999
+DEFAULT_REDIRECT_PORT = 41997
 DEFAULT_REDIRECT_URI = f"http://127.0.0.1:{DEFAULT_REDIRECT_PORT}/callback"
+_URL_RE = re.compile(r"https?://[^\s<>\"']+")
 
 
 def _load_client_config(client_json_path: str | None = None) -> tuple[str, str]:
@@ -104,7 +106,10 @@ def start_google_auth(
         return {
             "status": "pending_paste",
             "auth_url": auth_url,
-            "next_step": "Open auth_url in a browser, approve, then run: tuikbrain connect google --code '<full-redirect-url>'",
+            "next_step": (
+                "Open auth_url in a browser, approve, then run: "
+                "tuikbrain connect google --code '<full-redirect-url>'"
+            ),
         }
 
     # Try local loopback callback listener
@@ -128,7 +133,10 @@ def start_google_auth(
         return {
             "status": "pending_paste",
             "auth_url": auth_url,
-            "next_step": "Timed out waiting for local callback. Finish in browser and run: tuikbrain connect google --code '<full-redirect-url>'",
+            "next_step": (
+                "Timed out waiting for local callback. Finish in browser and run: "
+                "tuikbrain connect google --code '<full-redirect-url>'"
+            ),
         }
 
     return exchange_google_code(
@@ -143,10 +151,31 @@ def finish_google_paste(code_or_url: str) -> dict[str, Any]:
     pending = load_cred("google_pending") or load_cred("google")
     if not pending:
         raise RuntimeError("No pending Google OAuth flow found. Run `tuikbrain connect google --paste` first.")
-    code = code_or_url.strip()
-    if code.startswith("http"):
-        qs = parse_qs(urlparse(code).query)
+    expected_state = str(pending.get("state") or "").strip()
+    raw = code_or_url.strip()
+    if not raw.startswith(("http://", "https://")):
+        m = _URL_RE.search(raw)
+        if m:
+            raw = m.group(0)
+    if raw.startswith(("http://", "https://")):
+        qs = parse_qs(urlparse(raw).query)
+        err = (qs.get("error_description") or qs.get("error") or [""])[0].strip()
+        if err:
+            raise RuntimeError(f"Google sign-in did not complete: {err}")
+        pasted_state = (qs.get("state") or [""])[0].strip()
+        if expected_state and (not pasted_state or not hmac.compare_digest(pasted_state, expected_state)):
+            raise ValueError(
+                "OAuth callback state is missing or does not match the active Google sign-in session. "
+                "Please request a fresh link and try again."
+            )
         code = (qs.get("code") or [""])[0]
+    else:
+        if expected_state:
+            raise ValueError(
+                "Paste the full redirect URL (including both code and state) from your browser address bar "
+                "so OAuth state can be verified."
+            )
+        code = raw
     if not code:
         raise ValueError("Could not extract authorization code from input.")
     return exchange_google_code(
@@ -446,6 +475,64 @@ def _ingest_calendar(cfg: BrainConfig, headers: dict[str, str]) -> int:
     return written
 
 
+def _extract_google_person_fields(
+    person: dict[str, Any],
+) -> tuple[Any, list[str], list[str], Any, Any] | None:
+    names = person.get("names") or []
+    emails = [
+        str(e.get("value")).strip().lower()
+        for e in (person.get("emailAddresses") or [])
+        if e.get("value")
+    ]
+    phones = [
+        str(p.get("value")).strip()
+        for p in (person.get("phoneNumbers") or [])
+        if p.get("value")
+    ]
+    orgs = person.get("organizations") or []
+    if not names and not emails and not phones:
+        return None
+    display = (
+        (names[0].get("displayName") if names else None)
+        or (emails[0] if emails else phones[0])
+    )
+    company = orgs[0].get("name") if orgs else None
+    role = orgs[0].get("title") if orgs else None
+    return display, emails, phones, company, role
+
+
+def _build_google_person_note(
+    display: Any,
+    source_tag: str,
+    emails: list[str],
+    phones: list[str],
+    company: Any,
+    role: Any,
+) -> tuple[dict[str, Any], str]:
+    fm: dict[str, Any] = {
+        "type": "person",
+        "title": display,
+        "source": source_tag,
+    }
+    if emails:
+        fm["email"] = emails[0]
+        fm["emails"] = emails
+    if phones:
+        fm["phones"] = phones
+    if company:
+        fm["company"] = company
+    if role:
+        fm["role"] = role
+    lines = [f"# {display}", ""]
+    if role or company:
+        lines.append(f"- **Role:** {role or ''} {f'at {company}' if company else ''}".strip())
+    if emails:
+        lines.append(f"- **Email:** {', '.join(emails)}")
+    if phones:
+        lines.append(f"- **Phone:** {', '.join(phones)}")
+    return fm, "\n".join(lines) + "\n"
+
+
 def _save_google_person_list(
     vault_path: Path,
     people_list: list[dict[str, Any]],
@@ -455,15 +542,10 @@ def _save_google_person_list(
 ) -> int:
     written = 0
     for person in people_list:
-        names = person.get("names") or []
-        emails = [str(e.get("value")).strip().lower() for e in (person.get("emailAddresses") or []) if e.get("value")]
-        phones = [str(p.get("value")).strip() for p in (person.get("phoneNumbers") or []) if p.get("value")]
-        orgs = person.get("organizations") or []
-        if not names and not emails and not phones:
+        parsed = _extract_google_person_fields(person)
+        if parsed is None:
             continue
-        display = (names[0].get("displayName") if names else None) or (emails[0] if emails else phones[0])
-        company = orgs[0].get("name") if orgs else None
-        role = orgs[0].get("title") if orgs else None
+        display, emails, phones, company, role = parsed
         stem = slugify(str(display))
         if not stem:
             continue
@@ -471,28 +553,8 @@ def _save_google_person_list(
         # Never overwrite an already enriched/manual profile; only create stub if missing
         if dest.exists():
             continue
-        fm: dict[str, Any] = {
-            "type": "person",
-            "title": display,
-            "source": source_tag,
-        }
-        if emails:
-            fm["email"] = emails[0]
-            fm["emails"] = emails
-        if phones:
-            fm["phones"] = phones
-        if company:
-            fm["company"] = company
-        if role:
-            fm["role"] = role
-        lines = [f"# {display}", ""]
-        if role or company:
-            lines.append(f"- **Role:** {role or ''} {f'at {company}' if company else ''}".strip())
-        if emails:
-            lines.append(f"- **Email:** {', '.join(emails)}")
-        if phones:
-            lines.append(f"- **Phone:** {', '.join(phones)}")
-        written_path = write_vault_note(vault_path, "people", stem, fm, "\n".join(lines) + "\n", cfg=cfg)
+        fm, body = _build_google_person_note(display, source_tag, emails, phones, company, role)
+        written_path = write_vault_note(vault_path, "people", stem, fm, body, cfg=cfg)
         if written_path is not None:
             written += 1
     return written

@@ -40,10 +40,16 @@ def spawn_composio_waiter(provider: str, account_id: str | None = None) -> None:
         for k, v in os.environ.items()
         if k not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV"}
     }
-    cmd = [sys.executable, "-m", "tuikbrain.cli", "connect", provider, "--wait-composio"]
+    clean_provider = str(provider or "").strip()
+    if not clean_provider or clean_provider.startswith("-") or "\x00" in clean_provider:
+        raise ValueError(f"Invalid OAuth provider name: {provider!r}")
+    cmd = [sys.executable, "-m", "tuikbrain.cli", "connect", clean_provider, "--wait-composio"]
     if account_id:
-        cmd.extend(["--account-id", str(account_id)])
-    subprocess.Popen(
+        clean_account = str(account_id).strip()
+        if clean_account.startswith("-") or "\x00" in clean_account:
+            raise ValueError(f"Invalid OAuth account_id: {account_id!r}")
+        cmd.extend(["--account-id", clean_account])
+    subprocess.Popen(  # noqa: S603
         cmd,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,

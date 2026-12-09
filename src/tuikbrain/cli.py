@@ -66,6 +66,7 @@ from tuikbrain.schema import add_type_to_schema, customize_brain, load_schema
 from tuikbrain.search import (
     add_link,
     append_page,
+    clean_vault,
     edit_page,
     forget_page,
     get_graph,
@@ -140,7 +141,9 @@ def _wire_hermes(cfg: Any, *, install_crons: bool = False) -> dict[str, Any]:
             "--args",
             "mcp",
         ]
-        res = subprocess.run(cmd, text=True, capture_output=True, input="y\ny\n", check=False)
+        res = subprocess.run(  # noqa: S603
+            cmd, text=True, capture_output=True, input="y\ny\n", check=False
+        )
         combined = f"{res.stdout}\n{res.stderr}"
         ok = (
             res.returncode == 0
@@ -177,19 +180,49 @@ def _wire_hermes(cfg: Any, *, install_crons: bool = False) -> dict[str, Any]:
         ingest_sh.chmod(0o755)
         maintain_sh.chmod(0o755)
 
-        existing = subprocess.run([hermes_bin, "cron", "list"], text=True, capture_output=True, check=False).stdout
+        existing = subprocess.run(  # noqa: S603
+            [hermes_bin, "cron", "list"], text=True, capture_output=True, check=False
+        ).stdout
         created: list[str] = []
         if "tuikbrain-ingest" not in existing:
-            r1 = subprocess.run(
-                [hermes_bin, "cron", "create", "every 1h", "--name", "tuikbrain-ingest", "--script", "tuikbrain_ingest.sh", "--no-agent", "--deliver", "local"],
-                text=True, capture_output=True, check=False,
+            r1 = subprocess.run(  # noqa: S603
+                [
+                    hermes_bin,
+                    "cron",
+                    "create",
+                    "every 1h",
+                    "--name",
+                    "tuikbrain-ingest",
+                    "--script",
+                    "tuikbrain_ingest.sh",
+                    "--no-agent",
+                    "--deliver",
+                    "local",
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
             )
             if r1.returncode == 0:
                 created.append("tuikbrain-ingest")
         if "tuikbrain-maintain" not in existing:
-            r2 = subprocess.run(
-                [hermes_bin, "cron", "create", "0 2 * * *", "--name", "tuikbrain-maintain", "--script", "tuikbrain_maintain.sh", "--no-agent", "--deliver", "local"],
-                text=True, capture_output=True, check=False,
+            r2 = subprocess.run(  # noqa: S603
+                [
+                    hermes_bin,
+                    "cron",
+                    "create",
+                    "0 2 * * *",
+                    "--name",
+                    "tuikbrain-maintain",
+                    "--script",
+                    "tuikbrain_maintain.sh",
+                    "--no-agent",
+                    "--deliver",
+                    "local",
+                ],
+                text=True,
+                capture_output=True,
+                check=False,
             )
             if r2.returncode == 0:
                 created.append("tuikbrain-maintain")
@@ -307,6 +340,12 @@ def cmd_append(args: argparse.Namespace) -> int:
 def cmd_forget(args: argparse.Namespace) -> int:
     cfg = load_config()
     _print_json(forget_page(cfg, args.slug, reason=args.reason))
+    return 0
+
+
+def cmd_clean_brain(args: argparse.Namespace) -> int:
+    cfg = load_config()
+    _print_json(clean_vault(cfg, reason=args.reason))
     return 0
 
 
@@ -548,7 +587,8 @@ def cmd_connect(args: argparse.Namespace) -> int:
         return 0
 
     raise SystemExit(
-        f"Unknown app '{args.provider}'. Supported: composio, {', '.join(MANAGED_TOOLKITS)}, google, fireflies, granola."
+        f"Unknown app '{args.provider}'. "
+        f"Supported: composio, {', '.join(MANAGED_TOOLKITS)}, google, fireflies, granola."
     )
 
 
@@ -611,7 +651,11 @@ def cmd_connections(args: argparse.Namespace) -> int:
     )
     native.extend(
         [
-            {"provider": "google", "services": ["gmail", "googlecalendar", "googlecontacts"], "connected": google_connected},
+            {
+                "provider": "google",
+                "services": ["gmail", "googlecalendar", "googlecontacts"],
+                "connected": google_connected,
+            },
             {
                 "provider": "fireflies",
                 "services": ["meetings"],
@@ -783,7 +827,11 @@ def cmd_weekly_review(args: argparse.Namespace) -> int:
 
 def cmd_check_connections(args: argparse.Namespace) -> int:
     cfg = load_config()
-    res = check_connection_health(cfg, alert_only=args.alert_only)
+    res = check_connection_health(
+        cfg,
+        alert_only=args.alert_only,
+        generate_reconnect_links=getattr(args, "reconnect_links", False),
+    )
     if args.text:
         if res["summary_markdown"]:
             print(res["summary_markdown"])
@@ -822,6 +870,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
         static_client=args.static_client,
         redirect_uris=list(args.redirect_uri) or None,
         no_auth=args.no_auth,
+        show_secret=args.show_secret,
     )
     return 0
 
@@ -838,8 +887,16 @@ def build_parser() -> argparse.ArgumentParser:
         sp.add_argument("--vault", help="Vault directory (default: ~/brain)")
         sp.add_argument("--db-url", help="PostgreSQL connection URL")
         sp.add_argument("--hermes", action="store_true", help="Register Tuik Brain MCP server in Hermes")
-        sp.add_argument("--crons", action="store_true", help="Also register hourly ingest + nightly maintain Hermes crons")
-        sp.add_argument("--force-templates", action="store_true", help="Overwrite schema.yaml & enrichment.yaml with defaults")
+        sp.add_argument(
+            "--crons",
+            action="store_true",
+            help="Also register hourly ingest + nightly maintain Hermes crons",
+        )
+        sp.add_argument(
+            "--force-templates",
+            action="store_true",
+            help="Overwrite schema.yaml & enrichment.yaml with defaults",
+        )
         sp.set_defaults(func=cmd_init if name == "init" else cmd_setup)
 
     sp = sub.add_parser("sync", help="Sync and embed Markdown files and images from vault")
@@ -847,12 +904,19 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--force", action="store_true")
     sp.set_defaults(func=cmd_sync)
 
-    sp = sub.add_parser("search", help="Hybrid multimodal search or exact literal search across text, images, and graph")
+    sp = sub.add_parser(
+        "search",
+        help="Hybrid multimodal search or exact literal search across text, images, and graph",
+    )
     sp.add_argument("query", nargs="?", default=None, help="Text query")
     sp.add_argument("--image", help="Image path or URL for visual/multimodal search")
     sp.add_argument("--type", help="Filter by schema page type")
     sp.add_argument("--modality", choices=["text", "image"], help="Filter by modality")
-    sp.add_argument("--exact", action="store_true", help="Exhaustive literal search (emails, phones, IDs, exact quotes)")
+    sp.add_argument(
+        "--exact",
+        action="store_true",
+        help="Exhaustive literal search (emails, phones, IDs, exact quotes)",
+    )
     sp.add_argument("--limit", type=int, default=8)
     sp.add_argument("--json", action="store_true")
     sp.set_defaults(func=cmd_search)
@@ -896,6 +960,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("slug")
     sp.add_argument("--reason", default="archived")
     sp.set_defaults(func=cmd_forget)
+
+    sp_cb = sub.add_parser("clean-brain", help="Archive all active notes and open follow-ups to .trash")
+    sp_cb.add_argument("--reason", default="clean_brain")
+    sp_cb.set_defaults(func=cmd_clean_brain)
 
     sp = sub.add_parser("restore", help="Restore a soft-deleted page from .trash or version history")
     sp.add_argument("slug")
@@ -951,19 +1019,29 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--company")
     sp.add_argument("--include-phone", action="store_true", help="Opt in to treg phone lookup")
     sp.add_argument("--include-personal-email", action="store_true", help="Opt in to treg personal email lookup")
-    sp.add_argument("--deep", action="store_true", help="Enable all optional treg people-search/phone/personal-email steps")
+    sp.add_argument(
+        "--deep",
+        action="store_true",
+        help="Enable all optional treg people-search/phone/personal-email steps",
+    )
     sp.add_argument("--force", action="store_true")
     sp.add_argument("--stale", action="store_true", help="Enrich stale/new contacts")
     sp.add_argument("--limit", type=int, default=5)
     sp.set_defaults(func=cmd_enrich)
 
-    sp_ec = sub.add_parser("enrich-candidates", help="List contacts/companies missing info with suggested enrichment strategies")
+    sp_ec = sub.add_parser(
+        "enrich-candidates",
+        help="List contacts/companies missing info with suggested enrichment strategies",
+    )
     sp_ec.add_argument("--limit", type=int, default=10)
     sp_ec.add_argument("--category", choices=["person", "company", ""], default="")
     sp_ec.add_argument("--text", action="store_true", help="Print plain-English Telegram Markdown")
     sp_ec.set_defaults(func=cmd_enrich_candidates)
 
-    sp_lk = sub.add_parser("lookup", help="Ad-hoc contact/company LinkedIn & profile lookup without saving to the vault")
+    sp_lk = sub.add_parser(
+        "lookup",
+        help="Ad-hoc contact/company LinkedIn & profile lookup without saving to the vault",
+    )
     sp_lk.add_argument("name")
     sp_lk.add_argument("--company")
     sp_lk.add_argument("--email")
@@ -974,7 +1052,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp_lk.add_argument("--role")
     sp_lk.add_argument("--include-phone", action="store_true", help="Opt in to treg phone lookup")
     sp_lk.add_argument("--include-personal-email", action="store_true", help="Opt in to treg personal email lookup")
-    sp_lk.add_argument("--deep", action="store_true", help="Enable all optional treg people-search/phone/personal-email steps")
+    sp_lk.add_argument(
+        "--deep",
+        action="store_true",
+        help="Enable all optional treg people-search/phone/personal-email steps",
+    )
     sp_lk.add_argument("--category", choices=["person", "company"], default="person")
     sp_lk.set_defaults(func=cmd_lookup)
 
@@ -992,12 +1074,45 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_connect)
 
     def _cmd_disconnect(dargs: argparse.Namespace) -> int:
-        _print_json(remove_composio_account(dargs.provider, dargs.account_id))
+        from tuikbrain.connectors.composio_ingest import _normalize_toolkit
+
+        slug = _normalize_toolkit(dargs.provider)
+        aid = str(dargs.account_id or "").strip()
+        if not aid:
+            accs = list_all_composio_accounts().get(slug) or []
+            needle = str(getattr(dargs, "target", "") or "").strip().lower()
+            if needle:
+                for field in ("id", "email", "alias", "account_name"):
+                    exact = [a for a in accs if str(a.get(field) or "").strip().lower() == needle]
+                    if len(exact) == 1:
+                        aid = str(exact[0].get("id") or "")
+                        break
+                if not aid:
+                    partial = [
+                        a
+                        for a in accs
+                        if needle in str(a.get("email") or "").lower()
+                        or needle in str(a.get("account_name") or "").lower()
+                        or needle in str(a.get("alias") or "").lower()
+                    ]
+                    if len(partial) == 1:
+                        aid = str(partial[0].get("id") or "")
+            elif len(accs) == 1:
+                aid = str(accs[0].get("id") or "")
+            else:
+                active = [a for a in accs if a.get("active")]
+                if len(active) == 1:
+                    aid = str(active[0].get("id") or "")
+        if not aid:
+            _print_json({"error": f"Could not uniquely identify {slug} account to disconnect."})
+            return 1
+        _print_json(remove_composio_account(slug, aid))
         return 0
 
     sp_dc = sub.add_parser("disconnect", help="Disconnect a specific Composio-connected account")
     sp_dc.add_argument("provider", help="App slug (e.g. gmail, googlecalendar, outlook)")
-    sp_dc.add_argument("--account-id", required=True, help="Account ID from `tuikbrain connections`")
+    sp_dc.add_argument("--account-id", default="", help="Account ID from `tuikbrain connections`")
+    sp_dc.add_argument("--target", default="", help="Account email, display name, or current label")
     sp_dc.set_defaults(func=_cmd_disconnect)
 
     def _cmd_rename_account(rargs: argparse.Namespace) -> int:
@@ -1045,7 +1160,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp = sub.add_parser("maintain", help="Run nightly maintenance, synthesis, and doctor check (Cron 2)")
     sp.add_argument("--enrich-limit", type=int, default=5)
     sp.add_argument("--with-enrich", action="store_true", help="Also auto-enrich stale contacts (off by default)")
-    sp.add_argument("--skip-enrich", action="store_true", help="Deprecated no-op; enrichment is already skipped by default")
+    sp.add_argument(
+        "--skip-enrich",
+        action="store_true",
+        help="Deprecated no-op; enrichment is already skipped by default",
+    )
     sp.add_argument("--skip-dream", action="store_true")
     sp.set_defaults(func=cmd_maintain)
 
@@ -1100,6 +1219,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     sp_cc = sub.add_parser("check-connections", help="Verify connected apps and alert only on expired sign-ins")
     sp_cc.add_argument("--alert-only", action="store_true", help="Stay silent when all connected apps are healthy")
+    sp_cc.add_argument(
+        "--reconnect-links",
+        action="store_true",
+        help="Generate fresh sign-in links for expired connections",
+    )
     sp_cc.add_argument("--text", action="store_true", help="Print human-readable Markdown")
     sp_cc.set_defaults(func=cmd_check_connections)
 
@@ -1123,7 +1247,14 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cust = sub.add_parser("customize", help="Customize categories, relations, and enrichment sections")
     sp_cust.add_argument(
         "--action",
-        choices=["show", "add_category", "update_category", "remove_category", "add_relation", "set_enrichment_sections"],
+        choices=[
+            "show",
+            "add_category",
+            "update_category",
+            "remove_category",
+            "add_relation",
+            "set_enrichment_sections",
+        ],
         default="show",
     )
     sp_cust.add_argument("--category", default="")
@@ -1148,11 +1279,33 @@ def build_parser() -> argparse.ArgumentParser:
     sp_srv.add_argument("--host", default="127.0.0.1", help="Bind address (default: 127.0.0.1)")
     sp_srv.add_argument("--port", type=int, default=8788, help="Port to listen on (default: 8788)")
     sp_srv.add_argument("--public-url", default="", help="Public HTTPS base URL (e.g. https://brain.example.com)")
-    sp_srv.add_argument("--tunnel", action="store_true", help="Launch a temporary Cloudflare Quick Tunnel for instant testing")
-    sp_srv.add_argument("--reset-password", action="store_true", help="Generate and print a new OAuth access passphrase")
-    sp_srv.add_argument("--static-client", action="store_true", help="Also generate static OAuth Client ID and Client Secret")
-    sp_srv.add_argument("--redirect-uri", action="append", default=[], help="Redirect URI for --static-client (repeatable)")
+    sp_srv.add_argument(
+        "--tunnel",
+        action="store_true",
+        help="Launch a temporary Cloudflare Quick Tunnel for instant testing",
+    )
+    sp_srv.add_argument(
+        "--reset-password",
+        action="store_true",
+        help="Generate and print a new OAuth access passphrase",
+    )
+    sp_srv.add_argument(
+        "--static-client",
+        action="store_true",
+        help="Also generate static OAuth Client ID and Client Secret",
+    )
+    sp_srv.add_argument(
+        "--redirect-uri",
+        action="append",
+        default=[],
+        help="Redirect URI for --static-client (repeatable)",
+    )
     sp_srv.add_argument("--no-auth", action="store_true", help="Disable OAuth (local loopback testing only)")
+    sp_srv.add_argument(
+        "--show-secret",
+        action="store_true",
+        help="Print newly generated passphrase/client secret even in non-interactive stdout",
+    )
     sp_srv.set_defaults(func=cmd_serve)
 
     return p

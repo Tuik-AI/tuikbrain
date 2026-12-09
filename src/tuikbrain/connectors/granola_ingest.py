@@ -95,41 +95,43 @@ async def _pull_granola_mcp_notes() -> list[dict[str, Any]]:
     )
     from mcp.shared._httpx_utils import create_mcp_http_client
 
-    async with create_mcp_http_client(auth=auth) as http_client:
-        async with streamable_http_client(GRANOLA_MCP_URL, http_client=http_client) as streams:
-            read_stream, write_stream = streams[0], streams[1]
-            async with ClientSession(read_stream, write_stream) as session:
-                await session.initialize()
-                listed = await session.call_tool("list_meetings", {})
-                raw_text = "\n".join(
-                    getattr(c, "text", "") for c in listed.content if getattr(c, "type", "") == "text"
-                )
-                meetings: list[dict[str, Any]] = []
-                try:
-                    parsed = json.loads(raw_text)
-                    if isinstance(parsed, list):
-                        meetings = parsed
-                    elif isinstance(parsed, dict):
-                        meetings = parsed.get("meetings") or parsed.get("notes") or []
-                except json.JSONDecodeError as exc:
-                    logger.debug("Failed decoding Granola list_meetings payload: %s", exc)
-                ids = [str(m.get("id")) for m in meetings if isinstance(m, dict) and m.get("id")]
-                if not ids:
-                    return meetings
-                detailed = await session.call_tool("get_meetings", {"meeting_ids": ids[:25]})
-                det_text = "\n".join(
-                    getattr(c, "text", "") for c in detailed.content if getattr(c, "type", "") == "text"
-                )
-                try:
-                    det_parsed = json.loads(det_text)
-                    if isinstance(det_parsed, list):
-                        return det_parsed
-                    if isinstance(det_parsed, dict):
-                        return det_parsed.get("meetings") or det_parsed.get("notes") or meetings
-                except json.JSONDecodeError as exc:
-                    logger.debug("Failed decoding Granola get_meetings payload: %s", exc)
-                    return meetings
+    async with (
+        create_mcp_http_client(auth=auth) as http_client,
+        streamable_http_client(GRANOLA_MCP_URL, http_client=http_client) as streams,
+    ):
+        read_stream, write_stream = streams[0], streams[1]
+        async with ClientSession(read_stream, write_stream) as session:
+            await session.initialize()
+            listed = await session.call_tool("list_meetings", {})
+            raw_text = "\n".join(
+                getattr(c, "text", "") for c in listed.content if getattr(c, "type", "") == "text"
+            )
+            meetings: list[dict[str, Any]] = []
+            try:
+                parsed = json.loads(raw_text)
+                if isinstance(parsed, list):
+                    meetings = parsed
+                elif isinstance(parsed, dict):
+                    meetings = parsed.get("meetings") or parsed.get("notes") or []
+            except json.JSONDecodeError as exc:
+                logger.debug("Failed decoding Granola list_meetings payload: %s", exc)
+            ids = [str(m.get("id")) for m in meetings if isinstance(m, dict) and m.get("id")]
+            if not ids:
                 return meetings
+            detailed = await session.call_tool("get_meetings", {"meeting_ids": ids[:25]})
+            det_text = "\n".join(
+                getattr(c, "text", "") for c in detailed.content if getattr(c, "type", "") == "text"
+            )
+            try:
+                det_parsed = json.loads(det_text)
+                if isinstance(det_parsed, list):
+                    return det_parsed
+                if isinstance(det_parsed, dict):
+                    return det_parsed.get("meetings") or det_parsed.get("notes") or meetings
+            except json.JSONDecodeError as exc:
+                logger.debug("Failed decoding Granola get_meetings payload: %s", exc)
+                return meetings
+            return meetings
 
 
 def ingest_granola_mcp(cfg: BrainConfig) -> dict[str, Any]:
@@ -155,7 +157,13 @@ def ingest_granola_mcp(cfg: BrainConfig) -> dict[str, Any]:
                 for a in attendees_raw
                 if a
             ]
-            summary = str(n.get("summary") or n.get("notes_markdown") or n.get("summary_markdown") or n.get("private_notes") or "")
+            summary = str(
+                n.get("summary")
+                or n.get("notes_markdown")
+                or n.get("summary_markdown")
+                or n.get("private_notes")
+                or ""
+            )
             if _render_granola_note(
                 cfg,
                 nid or slugify(title),
@@ -252,6 +260,77 @@ def _render_granola_note(
     return True
 
 
+def _extract_granola_attendees(raw_attendees: Any) -> list[str]:
+    return [
+        str(a.get("name") or a.get("email"))
+        for a in (raw_attendees or [])
+        if isinstance(a, dict) and (a.get("name") or a.get("email"))
+    ]
+
+
+def _fetch_granola_api_transcript(
+    client: httpx.Client,
+    note_id: str,
+    summary: str,
+) -> tuple[str, str]:
+    det = client.get(
+        f"{GRANOLA_API_BASE}/notes/{note_id}",
+        params={"include": "transcript"},
+    )
+    if det.status_code != 200:
+        return summary, ""
+    djson = det.json()
+    resolved_summary = summary or str(
+        djson.get("summary_markdown") or djson.get("summary_text") or ""
+    )
+    utts = djson.get("transcript") or []
+    if not isinstance(utts, list):
+        return resolved_summary, ""
+    transcript_text = "\n".join(
+        f"- **{u.get('speaker', {}).get('source', 'speaker')}**: {u.get('text', '')}"
+        for u in utts
+        if isinstance(u, dict) and u.get("text")
+    )
+    return resolved_summary, transcript_text
+
+
+def _ingest_granola_api_note(
+    cfg: BrainConfig,
+    client: httpx.Client,
+    note: dict[str, Any],
+    *,
+    include_transcript: bool,
+) -> bool:
+    nid = str(note.get("id") or "")
+    title = str(note.get("title") or "Granola Meeting").strip()
+    created_at = str(note.get("created_at") or note.get("meeting_at") or "")
+    remote_upd = str(note.get("updated_at") or "")
+    stem = slugify(f"{created_at[:10]}-{title[:48]}-{nid[:10]}")
+    if nid and should_skip_ingested(
+        cfg,
+        source="granola",
+        external_id=nid,
+        remote_updated_at=remote_upd,
+        expected_rel_path=f"meetings/{stem}.md",
+    ):
+        return False
+    attendees = _extract_granola_attendees(note.get("attendees"))
+    summary = str(note.get("summary_markdown") or note.get("summary_text") or "")
+    transcript_text = ""
+    if include_transcript and nid:
+        summary, transcript_text = _fetch_granola_api_transcript(client, nid, summary)
+    return _render_granola_note(
+        cfg,
+        nid,
+        title,
+        created_at,
+        attendees,
+        summary,
+        transcript_text,
+        remote_updated_at=remote_upd,
+    )
+
+
 def ingest_granola_api(cfg: BrainConfig, *, include_transcript: bool = False) -> dict[str, Any]:
     key = _get_granola_key()
     if not key:
@@ -273,51 +352,7 @@ def ingest_granola_api(cfg: BrainConfig, *, include_transcript: bool = False) ->
                 r.raise_for_status()
                 data = r.json()
                 for n in data.get("notes") or []:
-                    nid = str(n.get("id") or "")
-                    title = str(n.get("title") or "Granola Meeting").strip()
-                    created_at = str(n.get("created_at") or n.get("meeting_at") or "")
-                    remote_upd = str(n.get("updated_at") or "")
-                    stem = slugify(f"{created_at[:10]}-{title[:48]}-{nid[:10]}")
-                    if nid and should_skip_ingested(
-                        cfg,
-                        source="granola",
-                        external_id=nid,
-                        remote_updated_at=remote_upd,
-                        expected_rel_path=f"meetings/{stem}.md",
-                    ):
-                        continue
-                    attendees = [
-                        str(a.get("name") or a.get("email"))
-                        for a in (n.get("attendees") or [])
-                        if isinstance(a, dict) and (a.get("name") or a.get("email"))
-                    ]
-                    summary = str(n.get("summary_markdown") or n.get("summary_text") or "")
-                    transcript_text = ""
-                    if include_transcript and nid:
-                        det = client.get(
-                            f"{GRANOLA_API_BASE}/notes/{nid}",
-                            params={"include": "transcript"},
-                        )
-                        if det.status_code == 200:
-                            djson = det.json()
-                            summary = summary or str(djson.get("summary_markdown") or djson.get("summary_text") or "")
-                            utts = djson.get("transcript") or []
-                            if isinstance(utts, list):
-                                transcript_text = "\n".join(
-                                    f"- **{u.get('speaker', {}).get('source', 'speaker')}**: {u.get('text', '')}"
-                                    for u in utts
-                                    if isinstance(u, dict) and u.get("text")
-                                )
-                    if _render_granola_note(
-                        cfg,
-                        nid,
-                        title,
-                        created_at,
-                        attendees,
-                        summary,
-                        transcript_text,
-                        remote_updated_at=remote_upd,
-                    ):
+                    if _ingest_granola_api_note(cfg, client, n, include_transcript=include_transcript):
                         written += 1
                 if not data.get("hasMore") or not data.get("cursor"):
                     break
@@ -350,11 +385,7 @@ def ingest_granola_cache(cfg: BrainConfig, cache_path: Path | None = None) -> di
             title = str(doc.get("title") or "Granola Note").strip()
             created_at = str(doc.get("created_at") or "")
             summary = str(doc.get("notes_markdown") or doc.get("notes_plain") or "")
-            attendees = [
-                str(p.get("name") or p.get("email"))
-                for p in (doc.get("people") or [])
-                if isinstance(p, dict) and (p.get("name") or p.get("email"))
-            ]
+            attendees = _extract_granola_attendees(doc.get("people"))
             if _render_granola_note(
                 cfg,
                 str(doc_id),
