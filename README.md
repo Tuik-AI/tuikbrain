@@ -60,7 +60,7 @@ GBrain proved that keeping notes as plain Markdown files backed by a fast search
 
 - **2 to 3 keys instead of ten:** [OpenRouter](https://openrouter.ai/settings/keys) handles chat, search, image reading, voice transcription, and reranking under one key, [Composio](https://app.composio.dev) handles app connections, and [treg.to](https://go.treg.to/marco) is optional for deep contact research.
 - **1-click app connections with multiple accounts:** Link work Gmail, personal Gmail, Outlook, Google Calendar, Google Drive, Notion, Slack, HubSpot, ClickUp, Granola, and Fireflies from clickable sign-in links.
-- **Easy to customize:** Start with 8 clean folders (**People, Companies, Meetings, Projects, Ideas, Research, Notes, Media**) and add, rename, or adjust categories and contact fields anytime just by asking.
+- **Easy to customize:** Start with 8 clean folders (**People, Companies, Meetings, Projects, Ideas, Research, Notes, Media**) and add, remove, or adjust categories and contact fields anytime just by asking.
 - **Voice and images work out of the box:** Send a voice memo or screenshot and search inside them later alongside your regular notes.
 - **It reminds you before things slip:** Ten minutes before a call, you get a quick brief on who you're meeting and any open promises between you, plus nudges when follow-ups go quiet.
 - **Mistakes are reversible:** Every edit saves a snapshot first, so one command puts your last change right back.
@@ -101,7 +101,7 @@ Connect **Gmail, Google Calendar, Outlook (Microsoft 365), Google Drive, Notion,
 
 ## ⏰ What Runs Automatically
 
-Tuik Brain runs **8 quiet background jobs** on your server so it doesn't waste AI credits when nothing is happening, and only notifies you when something actually needs your attention.
+Tuik Brain supports **8 quiet background jobs** (pre-wired automatically in the optional Telegram Agent, or schedulable via cron/systemd using `tuikbrain ingest`, `maintain`, `digest`, `pre-meeting`, `check-connections`, `enrich-candidates`, `nudges`, and `weekly-review`) so it doesn't waste AI credits when nothing is happening, and only notifies you when something actually needs your attention.
 
 | Schedule | Job | What it does for you |
 |---|---|---|
@@ -111,7 +111,7 @@ Tuik Brain runs **8 quiet background jobs** on your server so it doesn't waste A
 | **Daily at 08:00** | **Morning summary** | Sends a plain-English recap of what synced in the last 24 hours, new captures, and your top open follow-ups. |
 | **Daily at 09:00 &amp; 15:00** | **Connection check** | Verifies that your connected apps and AI credits are healthy, and alerts you with a 1-click sign-in link only if something expired or ran out. |
 | **Every 2 days at 10:00** | **Contact research suggestions** | Lists contacts missing info and asks which ones you want researched, instead of spending credits behind your back. |
-| **Mon &amp; Thu at 09:30** | **Slipping follow-up nudges** | Surfaces overdue commitments, items waiting on someone else for over 5 days, and key contacts you haven't touched in 30+ days. |
+| **Mon &amp; Thu at 09:30** | **Slipping follow-up nudges** | Surfaces overdue commitments, items waiting on someone else for over 7 days, and key contacts you haven't touched in 30+ days. |
 | **Friday at 17:00** | **Weekly review &amp; health check** | Summarizes your week, compares closed vs open follow-ups, flags possible duplicate contacts, and helps you tidy up. |
 
 ## 🤖 Free Telegram Agent (Optional)
@@ -124,10 +124,12 @@ If you're using that optional Telegram setup, you also get one-tap shortcuts:
 - `/search`: Search across saved notes, meetings, contacts, and images
 - `/loops`: See what you promised and what you're waiting on
 - `/connect`: Link Gmail, Google Calendar, Outlook, Drive, Notion, Slack, HubSpot, ClickUp, Granola, or Fireflies
+- `/labels`: Rename or organize labels across multiple connected accounts (e.g., `work`, `personal`)
 - `/sync`: Pull fresh updates from your connected apps right now
 - `/reminders`: View, pause, resume, or delete your personal reminders
 - `/customize`: View or change your categories and contact research sections
-- `/undo`: Reverse your last save, edit, archive, or follow-up change
+- `/revert` (or `/undo`): Reverse your last save, edit, archive, or follow-up change
+- `/credits` (or `/billing`): View AI usage and credit status
 - `/new`: Start a fresh conversation
 - `/help`: Show the quick command guide
 
@@ -159,6 +161,7 @@ Even if you're not a developer, you only have to run these commands once on your
 ### Step 1: Prepare your database
 
 ```bash
+# Ubuntu 24.04 (PostgreSQL 16); on older Ubuntu/Debian, replace 16 with your Postgres version
 sudo apt-get update && sudo apt-get install -y git curl postgresql postgresql-16-pgvector
 sudo -u postgres psql -c "CREATE USER tuikbrain WITH PASSWORD 'pick_a_strong_password';"
 sudo -u postgres psql -c "CREATE DATABASE tuikbrain OWNER tuikbrain;"
@@ -192,7 +195,7 @@ tuikbrain doctor
 
 ```bash
 tuikbrain connect gmail --oauth
-tuikbrain sync
+tuikbrain ingest
 tuikbrain search "pricing call"
 ```
 
@@ -218,13 +221,24 @@ Then connect it in **ChatGPT** or **Claude.ai**:
    *(In **Claude.ai**: open **Settings → Connectors → Add custom connector**.)*
 2. Paste the **Server URL** printed by `tuikbrain serve` (for example `https://....trycloudflare.com/mcp` or `https://brain.yourdomain.com/mcp`).
 3. Leave **Authentication** on **OAuth** with **Client ID / Secret blank** (Dynamic Client Registration is built in — or pass `--static-client` if a client asks for static credentials).
-4. Click **Create / Connect**, enter your **Access Passphrase** on the **Authorize Tuik Brain** screen, and click **Approve Access**. Your connection refreshes automatically in the background (run `tuikbrain serve --reset-password` anytime to generate a new passphrase, or set `TUIKBRAIN_MCP_PASSWORD` in `~/.tuikbrain/.env`).
+4. Click **Create / Connect**, enter your **Access Passphrase** on the **Authorize Tuik Brain** screen, and click **Approve Access**. Your connection refreshes automatically in the background (run `tuikbrain serve --reset-password` anytime to generate a new passphrase, pass `--show-secret` if running non-interactively and you want the passphrase printed, or set `TUIKBRAIN_MCP_PASSWORD` in `~/.tuikbrain/.env`).
 
 > **Tip:** `--tunnel` generates a temporary `trycloudflare.com` URL for testing that resets when stopped. For everyday use, point a domain (via Caddy/Nginx) or Tailscale Funnel at `http://127.0.0.1:8788` and run `tuikbrain serve --public-url https://your-host`.
 
 #### Option B: Local Desktop Clients (Claude Desktop, Cursor, ChatGPT Desktop, Hermes)
 
-Point your client's MCP configuration to `tuikbrain mcp` to expose all 28 `brain_*` tools over `stdio`.
+Point your client's MCP configuration to `tuikbrain mcp` to expose all 30 `brain_*` tools over `stdio`:
+
+```json
+{
+  "mcpServers": {
+    "tuikbrain": {
+      "command": "tuikbrain",
+      "args": ["mcp"]
+    }
+  }
+}
+```
 
 #### Option C: Free Telegram Agent
 
