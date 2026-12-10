@@ -895,13 +895,13 @@ def _proxy_request(
         params_list.append({"name": str(k), "value": str(v), "type": "header"})
 
     if is_consumer_key(api_key):
+        # Connect MCP COMPOSIO_PROXY_EXECUTE enforces additionalProperties=false and rejects
+        # connected_account_id/account; multi-account callers should prefer _execute_composio_tool.
         args: dict[str, Any] = {
             "toolkit_slug": toolkit_slug,
             "endpoint": endpoint,
             "method": method.upper(),
         }
-        if connected_account_id:
-            args["connected_account_id"] = connected_account_id
         if params_list:
             args["parameters"] = params_list
         if body is not None:
@@ -1881,6 +1881,78 @@ def ingest_composio_outlook(
 # ---------------------------------------------------------------------------
 # 4. Notion
 # ---------------------------------------------------------------------------
+def _fetch_notion_pages(
+    client: httpx.Client,
+    *,
+    api_key: str,
+    acc_id: str,
+    limit: int,
+) -> list[dict[str, Any]]:
+    if is_consumer_key(api_key):
+        data = _execute_composio_tool(
+            client,
+            api_key=api_key,
+            tool_slug="NOTION_SEARCH_NOTION_PAGE",
+            arguments={
+                "filter_value": "page",
+                "timestamp": "last_edited_time",
+                "direction": "descending",
+                "page_size": min(limit, 50),
+            },
+            account_id=acc_id,
+        )
+    else:
+        data = _proxy_request(
+            client,
+            api_key=api_key,
+            toolkit_slug="notion",
+            connected_account_id=acc_id,
+            endpoint="https://api.notion.com/v1/search",
+            method="POST",
+            extra_headers={"Notion-Version": "2022-06-28"},
+            body={
+                "filter": {"property": "object", "value": "page"},
+                "sort": {"direction": "descending", "timestamp": "last_edited_time"},
+                "page_size": min(limit, 50),
+            },
+        )
+    if not isinstance(data, dict):
+        return []
+    return [p for p in (data.get("results") or []) if isinstance(p, dict)]
+
+
+def _fetch_notion_blocks(
+    client: httpx.Client,
+    *,
+    api_key: str,
+    acc_id: str,
+    page_id: str,
+) -> list[dict[str, Any]]:
+    if is_consumer_key(api_key):
+        blocks_data = _execute_composio_tool(
+            client,
+            api_key=api_key,
+            tool_slug="NOTION_FETCH_BLOCK_CONTENTS",
+            arguments={"block_id": page_id, "page_size": 100},
+            account_id=acc_id,
+        )
+    else:
+        blocks_data = _proxy_request(
+            client,
+            api_key=api_key,
+            toolkit_slug="notion",
+            connected_account_id=acc_id,
+            endpoint=f"https://api.notion.com/v1/blocks/{page_id}/children",
+            method="GET",
+            extra_headers={"Notion-Version": "2022-06-28"},
+            query_params={"page_size": 100},
+        )
+    if not isinstance(blocks_data, dict):
+        return []
+    raw = blocks_data.get("results") or (blocks_data.get("block_child_data") or {}).get("results") or []
+    return [b for b in raw if isinstance(b, dict)]
+
+
 def ingest_composio_notion(cfg: BrainConfig, *, account_id: str | None = None, limit: int = 20) -> dict[str, Any]:
     api_key = get_composio_api_key()
     if not api_key:
@@ -1892,23 +1964,7 @@ def ingest_composio_notion(cfg: BrainConfig, *, account_id: str | None = None, l
     with ingest_session(cfg):
         written = 0
         with httpx.Client(timeout=30.0) as client:
-            data = _proxy_request(
-                client,
-                api_key=api_key,
-                toolkit_slug="notion",
-                connected_account_id=acc_id,
-                endpoint="https://api.notion.com/v1/search",
-                method="POST",
-                extra_headers={"Notion-Version": "2022-06-28"},
-                body={
-                    "filter": {"property": "object", "value": "page"},
-                    "sort": {"direction": "descending", "timestamp": "last_edited_time"},
-                    "page_size": min(limit, 50),
-                },
-            )
-            if not isinstance(data, dict):
-                data = {}
-            for page in data.get("results") or []:
+            for page in _fetch_notion_pages(client, api_key=api_key, acc_id=acc_id, limit=limit):
                 pid = str(page.get("id") or "")
                 if not pid:
                     continue
@@ -1924,18 +1980,8 @@ def ingest_composio_notion(cfg: BrainConfig, *, account_id: str | None = None, l
                     expected_rel_path=f"notes/{stem}.md",
                 ):
                     continue
-                blocks_data = _proxy_request(
-                    client,
-                    api_key=api_key,
-                    toolkit_slug="notion",
-                    connected_account_id=acc_id,
-                    endpoint=f"https://api.notion.com/v1/blocks/{pid}/children",
-                    method="GET",
-                    extra_headers={"Notion-Version": "2022-06-28"},
-                    query_params={"page_size": 100},
-                )
-                blocks = blocks_data.get("results") if isinstance(blocks_data, dict) else []
-                body_md = _render_blocks(blocks or [])
+                blocks = _fetch_notion_blocks(client, api_key=api_key, acc_id=acc_id, page_id=pid)
+                body_md = _render_blocks(blocks)
                 fm = {
                     "type": "note",
                     "title": title,
