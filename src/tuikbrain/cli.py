@@ -1269,6 +1269,35 @@ def build_parser() -> argparse.ArgumentParser:
     sp_cust.add_argument("--sections", default="", help="Comma-separated enrichment section names")
     sp_cust.set_defaults(func=cmd_customize)
 
+    def _cmd_action(aargs: argparse.Namespace) -> int:
+        from tuikbrain.connectors.action_store import cancel_pending_action, list_pending_actions
+        from tuikbrain.connectors.composio_actions import execute_pending_action
+
+        op = str(aargs.operation or "").strip().lower()
+        if op == "list":
+            _print_json({"pending": list_pending_actions()})
+            return 0
+        tok = str(aargs.token or "").strip()
+        if not tok:
+            _print_json({"error": "Approval token is required."})
+            return 1
+        if op == "cancel":
+            res = cancel_pending_action(tok)
+            _print_json(res)
+            return 0 if res.get("status") == "cancelled" else 1
+        if op == "approve":
+            cfg = load_config()
+            res = execute_pending_action(cfg, tok)
+            _print_json(res)
+            return 0 if res.get("status") == "executed" else 1
+        _print_json({"error": f"Unknown action operation: {op}"})
+        return 1
+
+    sp_act = sub.add_parser("action", help="List, approve, or cancel staged external app write actions")
+    sp_act.add_argument("operation", choices=["list", "approve", "cancel"], help="Action queue operation")
+    sp_act.add_argument("token", nargs="?", default="", help="One-shot approval token (act_...)")
+    sp_act.set_defaults(func=_cmd_action)
+
     sp = sub.add_parser("mcp", help="Run stdio MCP server")
     sp.set_defaults(func=cmd_mcp)
 

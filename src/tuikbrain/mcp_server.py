@@ -18,6 +18,17 @@ from tuikbrain.billing import ProviderCreditsError, credits_error_payload
 from tuikbrain.config import load_config
 from tuikbrain.decision_router import resolve_provider_and_alias
 from tuikbrain.errors import friendly_error_message, friendly_sync_issue_detailed
+from tuikbrain.connectors.action_store import cancel_pending_action, list_pending_actions
+from tuikbrain.connectors.composio_actions import (
+    execute_pending_action,
+    prepare_calendar_action,
+    prepare_crm_action,
+    prepare_drive_action,
+    prepare_email_action,
+    prepare_notion_action,
+    prepare_slack_action,
+    prepare_task_action,
+)
 from tuikbrain.connectors.composio_ingest import (
     has_composio,
     list_all_composio_accounts,
@@ -73,18 +84,25 @@ _SERVER_INSTRUCTIONS = (
     "Use brain_search or brain_think before answering questions about the user's notes, "
     "emails, meetings, contacts, images, or open follow-ups. Use brain_remember or "
     "brain_capture_voice to save new context, brain_edit or brain_append to update existing "
-    "items, and brain_connect when the user wants to link an external app."
+    "items, and brain_connect when the user wants to link an external app. "
+    "For external app writes (email, calendar, HubSpot CRM, ClickUp tasks, Slack, Notion, "
+    "Google Drive), every brain_*_action tool stages a preview requiring mandatory user "
+    "approval — always show the exact preview and wait for explicit approval before executing."
 )
 
 _TOOL_REGISTRY: list[tuple[Any, ToolAnnotations | None]] = []
 
 
-def _brain_tool(*, read_only: bool = False, destructive: bool = False) -> Any:
+def _brain_tool(*, read_only: bool = False, destructive: bool = False, open_world: bool = False) -> Any:
     annotations: ToolAnnotations | None = None
     if read_only:
-        annotations = ToolAnnotations(read_only_hint=True, destructive_hint=False)
-    elif destructive:
-        annotations = ToolAnnotations(destructive_hint=True, read_only_hint=False)
+        annotations = ToolAnnotations(read_only_hint=True, destructive_hint=False, open_world_hint=open_world)
+    elif destructive or open_world:
+        annotations = ToolAnnotations(
+            read_only_hint=False,
+            destructive_hint=destructive,
+            open_world_hint=open_world,
+        )
 
     def _decorator(fn: Any) -> Any:
         @functools.wraps(fn)
@@ -1113,6 +1131,341 @@ def brain_capture_voice(
         return _dump_mcp(res, cfg.vault_path)
     except Exception as exc:
         return _dump_mcp({"error": str(exc)}, cfg.vault_path)
+
+
+@_brain_tool(open_world=True)
+def brain_email_action(
+    action: str = "send",
+    provider: str = "auto",
+    account: str = "",
+    to: str = "",
+    cc: str = "",
+    bcc: str = "",
+    subject: str = "",
+    body: str = "",
+    is_html: bool = False,
+    thread_id: str = "",
+    draft_id: str = "",
+    query: str = "",
+) -> str:
+    """Stage a Gmail or Outlook email action for MANDATORY user approval (never sends immediately).
+
+    - `action`: 'send', 'draft', 'reply', or 'send_draft'.
+    - `provider`: 'auto' (default), 'gmail', or 'outlook'.
+    - `account`: optional account label/email/ID (required if multiple email accounts are connected).
+    - `to` / `cc` / `bcc`: comma-separated recipient email addresses.
+    - Returns a preview + `approval_token`. Nothing is sent until explicitly approved.
+    """
+    cfg = load_config()
+    return _dump_mcp(
+        prepare_email_action(
+            action=action,
+            provider=provider,
+            account=account,
+            to=to,
+            cc=cc,
+            bcc=bcc,
+            subject=subject,
+            body=body,
+            is_html=is_html,
+            thread_id=thread_id,
+            draft_id=draft_id,
+            query=query,
+        ),
+        cfg.vault_path,
+    )
+
+
+@_brain_tool(open_world=True)
+def brain_calendar_action(
+    action: str = "create",
+    provider: str = "auto",
+    account: str = "",
+    title: str = "",
+    start_time: str = "",
+    end_time: str = "",
+    timezone: str = "",
+    description: str = "",
+    location: str = "",
+    attendees: str = "",
+    all_day: bool = False,
+    online_meeting: bool = False,
+    calendar_id: str = "",
+    send_updates: str = "all",
+    event_id: str = "",
+    event_query: str = "",
+) -> str:
+    """Stage a Google Calendar or Outlook Calendar change for MANDATORY user approval.
+
+    - `action`: 'create', 'update', or 'delete'.
+    - `start_time` / `end_time`: ISO 8601 datetime (e.g. '2026-12-15T14:00:00') or YYYY-MM-DD for all-day.
+    - `attendees`: comma-separated attendee emails.
+    - `event_query`: human event title to locate the event on 'update'/'delete' when `event_id` is unknown.
+    - Returns a preview + `approval_token`. Nothing changes on the calendar until explicitly approved.
+    """
+    cfg = load_config()
+    return _dump_mcp(
+        prepare_calendar_action(
+            action=action,
+            provider=provider,
+            account=account,
+            title=title,
+            start_time=start_time,
+            end_time=end_time,
+            timezone=timezone,
+            description=description,
+            location=location,
+            attendees=attendees,
+            all_day=all_day,
+            online_meeting=online_meeting,
+            calendar_id=calendar_id,
+            send_updates=send_updates,
+            event_id=event_id,
+            event_query=event_query,
+        ),
+        cfg.vault_path,
+    )
+
+
+@_brain_tool(open_world=True)
+def brain_crm_action(
+    action: str,
+    account: str = "",
+    object_id: str = "",
+    query: str = "",
+    properties_json: str = "",
+    email: str = "",
+    first_name: str = "",
+    last_name: str = "",
+    company: str = "",
+    phone: str = "",
+    title: str = "",
+    stage: str = "",
+    amount: str = "",
+    note_body: str = "",
+    associate_to_type: str = "",
+    associate_to_id: str = "",
+    associate_to_query: str = "",
+) -> str:
+    """Stage a HubSpot CRM change for MANDATORY user approval (never mutates CRM immediately).
+
+    - `action`: 'create_contact', 'update_contact', 'create_company', 'update_company',
+      'create_deal', 'update_deal', 'create_note', or 'associate'.
+    - `query`: email, contact name, company name, or deal name to resolve `object_id` automatically.
+    - `properties_json`: optional JSON object of additional HubSpot internal property key/values.
+    - `associate_to_type` ('contact'|'company'|'deal') + `associate_to_id`/`associate_to_query` links records.
+    - Returns a preview + `approval_token`. Nothing changes in HubSpot until explicitly approved.
+    """
+    cfg = load_config()
+    return _dump_mcp(
+        prepare_crm_action(
+            action=action,
+            account=account,
+            object_id=object_id,
+            query=query,
+            properties=properties_json or None,
+            email=email,
+            first_name=first_name,
+            last_name=last_name,
+            company=company,
+            phone=phone,
+            title=title,
+            stage=stage,
+            amount=amount,
+            note_body=note_body,
+            associate_to_type=associate_to_type,
+            associate_to_id=associate_to_id,
+            associate_to_query=associate_to_query,
+        ),
+        cfg.vault_path,
+    )
+
+
+@_brain_tool(open_world=True)
+def brain_task_action(
+    action: str = "create",
+    account: str = "",
+    list_id: str = "",
+    list_name: str = "",
+    task_id: str = "",
+    task_name: str = "",
+    name: str = "",
+    description: str = "",
+    status: str = "",
+    priority: str = "",
+    due_date: str = "",
+    tags: str = "",
+    comment_text: str = "",
+    notify_all: bool = False,
+) -> str:
+    """Stage a ClickUp task change for MANDATORY user approval.
+
+    - `action`: 'create', 'update', 'comment', or 'delete'.
+    - `list_name` / `task_name`: human names resolved automatically to ClickUp IDs.
+    - `priority`: 'urgent', 'high', 'normal', or 'low'. `due_date`: ISO date/datetime.
+    - Returns a preview + `approval_token`. Nothing changes in ClickUp until explicitly approved.
+    """
+    cfg = load_config()
+    return _dump_mcp(
+        prepare_task_action(
+            action=action,
+            account=account,
+            list_id=list_id,
+            list_name=list_name,
+            task_id=task_id,
+            task_name=task_name,
+            name=name,
+            description=description,
+            status=status,
+            priority=priority,
+            due_date=due_date,
+            tags=tags,
+            comment_text=comment_text,
+            notify_all=notify_all,
+        ),
+        cfg.vault_path,
+    )
+
+
+@_brain_tool(open_world=True)
+def brain_slack_action(
+    action: str = "send",
+    account: str = "",
+    channel: str = "",
+    message: str = "",
+    thread_ts: str = "",
+    message_ts: str = "",
+    reply_broadcast: bool = False,
+) -> str:
+    """Stage a Slack message post or edit for MANDATORY user approval.
+
+    - `action`: 'send' or 'update'.
+    - `channel`: channel name (e.g. '#general') or channel ID (resolved automatically).
+    - Returns a preview + `approval_token`. Nothing is posted to Slack until explicitly approved.
+    """
+    cfg = load_config()
+    return _dump_mcp(
+        prepare_slack_action(
+            action=action,
+            account=account,
+            channel=channel,
+            message=message,
+            thread_ts=thread_ts,
+            message_ts=message_ts,
+            reply_broadcast=reply_broadcast,
+        ),
+        cfg.vault_path,
+    )
+
+
+@_brain_tool(open_world=True)
+def brain_notion_action(
+    action: str = "create_page",
+    account: str = "",
+    parent_id: str = "",
+    parent_title: str = "",
+    page_id: str = "",
+    page_title: str = "",
+    title: str = "",
+    markdown: str = "",
+    icon: str = "",
+    properties_json: str = "",
+    archived: bool | None = None,
+) -> str:
+    """Stage a Notion page create, append, or update for MANDATORY user approval.
+
+    - `action`: 'create_page', 'append', or 'update_page'.
+    - `parent_title` / `page_title`: human page titles resolved automatically to Notion UUIDs.
+    - Returns a preview + `approval_token`. Nothing changes in Notion until explicitly approved.
+    """
+    cfg = load_config()
+    return _dump_mcp(
+        prepare_notion_action(
+            action=action,
+            account=account,
+            parent_id=parent_id,
+            parent_title=parent_title,
+            page_id=page_id,
+            page_title=page_title,
+            title=title,
+            markdown=markdown,
+            icon=icon,
+            properties=properties_json or None,
+            archived=archived,
+        ),
+        cfg.vault_path,
+    )
+
+
+@_brain_tool(open_world=True)
+def brain_drive_action(
+    action: str = "create_file",
+    account: str = "",
+    name: str = "",
+    content: str = "",
+    mime_type: str = "application/vnd.google-apps.document",
+    folder_id: str = "",
+    folder_name: str = "",
+    file_id: str = "",
+    file_name: str = "",
+    description: str = "",
+    email_address: str = "",
+    domain: str = "",
+    role: str = "reader",
+    grantee_type: str = "user",
+    send_notification_email: bool = True,
+) -> str:
+    """Stage a Google Drive create, metadata update, or share action for MANDATORY user approval.
+
+    - `action`: 'create_file', 'update_metadata', or 'share'.
+    - `folder_name` / `file_name`: human names resolved automatically to Google Drive IDs.
+    - Returns a preview + `approval_token`. Nothing changes in Google Drive until explicitly approved.
+    """
+    cfg = load_config()
+    return _dump_mcp(
+        prepare_drive_action(
+            action=action,
+            account=account,
+            name=name,
+            content=content,
+            mime_type=mime_type,
+            folder_id=folder_id,
+            folder_name=folder_name,
+            file_id=file_id,
+            file_name=file_name,
+            description=description,
+            email_address=email_address,
+            domain=domain,
+            role=role,
+            grantee_type=grantee_type,
+            send_notification_email=send_notification_email,
+        ),
+        cfg.vault_path,
+    )
+
+
+@_brain_tool(destructive=True, open_world=True)
+def brain_approve_action(
+    approval_token: str = "",
+    decision: str = "approve",
+) -> str:
+    """Execute, cancel, or list approval-gated external app actions.
+
+    ONLY call with `decision='approve'` AFTER the user has explicitly reviewed and approved
+    the exact preview returned by a `brain_*_action` tool.
+    - `decision='approve'`: atomically consumes `approval_token` and runs the approved external action.
+    - `decision='cancel'`: discards `approval_token` with no external side effects.
+    - `decision='list'`: returns currently staged pending actions awaiting approval.
+    """
+    cfg = load_config()
+    choice = decision.strip().lower() or "approve"
+    if choice == "list":
+        return _dump_mcp({"pending": list_pending_actions()}, cfg.vault_path)
+    if choice == "cancel":
+        return _dump_mcp(cancel_pending_action(approval_token), cfg.vault_path)
+    if choice == "approve":
+        return _dump_mcp(execute_pending_action(cfg, approval_token), cfg.vault_path)
+    return _dump_mcp({"error": f"Unsupported decision '{decision}'. Use approve, cancel, or list."}, cfg.vault_path)
 
 
 mcp = create_mcp_server()

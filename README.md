@@ -94,8 +94,9 @@ Every action below works by chatting naturally inside your connected harness (Cl
 - **Look someone up before a call:** Ask for someone's LinkedIn, X handle, role, or recent posts without cluttering your notes until you ask to save them.
 - **Enrich existing contacts on your terms:** It checks strict identity anchors first (like LinkedIn URL, company, or work email) so it never mixes up two people with the same name, and it **never** overwrites your own *Assessment*, *Private Notes*, or *Relationships* sections.
 
-### 🔌 10 connected apps, 1-click sign-in
+### 🔌 10 connected apps, 1-click sign-in &amp; approval-gated actions
 Connect **Gmail, Google Calendar, Outlook (Microsoft 365), Google Drive, Notion, Slack, HubSpot, ClickUp, Granola, and Fireflies** using [Composio](https://app.composio.dev). You can connect **multiple accounts** for the same app (like `work` Gmail and `personal` Gmail), check connection health anytime, or disconnect an account in one command.
+- **Act across your apps with mandatory approval:** Send, draft, or reply to emails (Gmail &amp; Outlook), schedule or update calendar events, update HubSpot contacts/companies/deals/notes, manage ClickUp tasks, post to Slack, create or append Notion pages, and create or share Google Drive files. Every write action stages a full preview first and waits for your explicit approval (inline **Cancel / Approve** buttons on Telegram, or one-shot token confirmation over MCP/CLI) before anything is sent or modified.
 
 ---
 
@@ -227,7 +228,7 @@ Then connect it in **ChatGPT** or **Claude.ai**:
 
 #### Option B: Local Desktop Clients (Claude Desktop, Cursor, ChatGPT Desktop, Hermes)
 
-Point your client's MCP configuration to `tuikbrain mcp` to expose all 30 `brain_*` tools over `stdio`:
+Point your client's MCP configuration to `tuikbrain mcp` to expose all 38 `brain_*` tools over `stdio`:
 
 ```json
 {
