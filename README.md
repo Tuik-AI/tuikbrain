@@ -188,8 +188,8 @@ sudo -u postgres psql -d tuikbrain -c "CREATE EXTENSION IF NOT EXISTS vector; CR
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 
-uv tool install tuikbrain
-# Or from source for development:
+uv tool install "git+https://github.com/Tuik-AI/tuikbrain.git@v0.2.0"
+# Or from a local clone for development:
 # git clone https://github.com/Tuik-AI/tuikbrain.git && cd tuikbrain && uv tool install --force --editable .
 
 mkdir -p ~/.tuikbrain
@@ -241,7 +241,16 @@ Then connect it in **ChatGPT** or **Claude.ai**:
 
 #### Option B: Local Desktop Clients (Claude Desktop, Cursor, ChatGPT Desktop, Hermes)
 
-Point your client's MCP configuration to `tuikbrain mcp` to expose all 38 `brain_*` tools over `stdio`:
+For **Hermes Agent**, install the official portable plugin bundle (includes `mcp.json` + the `tuikbrain` workflow skill):
+
+```bash
+hermes plugins install tuikbrain
+hermes plugins enable tuikbrain
+```
+
+*(See [`hermes-plugin/README.md`](hermes-plugin/README.md) for local and remote Hermes setup details.)*
+
+For **Claude Desktop**, **Cursor**, **ChatGPT Desktop**, or manual Hermes setup, point your client's MCP configuration to `tuikbrain mcp` to expose all 38 `brain_*` tools over `stdio`:
 
 ```json
 {

@@ -1,0 +1,34 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
+  "name": "tuikbrain",
+  "version": "0.2.0",
+  "description": "Fast, multimodal second brain for Hermes Agent: plain Markdown notes + PostgreSQL pgvector hybrid search, voice & screenshot capture, follow-ups, 10 Composio app connectors, contact enrichment, and approval-gated write actions over MCP.",
+  "author": {
+    "name": "Tuik AI",
+    "url": "https://tuik.ai"
+  },
+  "homepage": "https://tuik.ai",
+  "repository": "https://github.com/Tuik-AI/tuikbrain",
+  "license": "MIT",
+  "keywords": [
+    "second-brain",
+    "memory",
+    "knowledge-graph",
+    "pgvector",
+    "markdown",
+    "multimodal",
+    "mcp",
+    "openrouter",
+    "composio"
+  ],
+  "extensions": {
+    "com.nousresearch.hermes": {
+      "servers": {
+        "tuikbrain": {
+          "trust": "untrusted",
+          "timeout": 120
+        }
+      }
+    }
+  }
+}

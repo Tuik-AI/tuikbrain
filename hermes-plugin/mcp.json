@@ -1,0 +1,18 @@
+{
+  "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
+  "mcpServers": {
+    "tuikbrain": {
+      "type": "stdio",
+      "command": "tuikbrain",
+      "args": ["mcp"],
+      "env": {
+        "TUIKBRAIN_HOME": "${TUIKBRAIN_HOME}",
+        "TUIKBRAIN_VAULT": "${TUIKBRAIN_VAULT}",
+        "TUIKBRAIN_DB_URL": "${TUIKBRAIN_DB_URL}",
+        "OPENROUTER_API_KEY": "${OPENROUTER_API_KEY}",
+        "COMPOSIO_API_KEY": "${COMPOSIO_API_KEY}",
+        "TREG_TOKEN": "${TREG_TOKEN}"
+      }
+    }
+  }
+}
