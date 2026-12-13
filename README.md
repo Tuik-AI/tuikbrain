@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.png" alt="Tuik Brain vs GBrain: A fast and multimodal second brain with zero headaches" width="100%" />
+  <img src="https://raw.githubusercontent.com/Tuik-AI/tuikbrain/main/assets/banner.png" alt="Tuik Brain vs GBrain: A fast and multimodal second brain with zero headaches" width="100%" />
 </p>
 
 <h1 align="center">🧠 Tuik Brain</h1>
@@ -157,9 +157,22 @@ You can run Tuik Brain on any Ubuntu or Debian Linux server, or keep it running 
 
 ## 🛠️ 5-Minute Setup
 
-Even if you're not a developer, you only have to run these commands once on your Linux server (Ubuntu/Debian with Python 3.11+ and Postgres 15+ with `pgvector`).
+Even if you're not a developer, you only have to run these commands once on macOS, Windows, or Linux (Python 3.11–3.13 and Postgres 15+ with `pgvector`).
 
 ### Step 1: Prepare your database
+
+#### Option A: Docker (1 command — macOS, Windows, or Linux)
+
+Uses the bundled [`docker-compose.yml`](https://github.com/Tuik-AI/tuikbrain/blob/main/docker-compose.yml) (binds strictly to `127.0.0.1:5432` with `pgvector/pgvector:pg16` and persistent storage):
+
+```bash
+curl -fsSLO https://raw.githubusercontent.com/Tuik-AI/tuikbrain/main/docker-compose.yml
+TUIKBRAIN_PG_PASSWORD=pick_a_strong_password docker compose up -d
+```
+
+*(Or run `docker compose up -d` inside a cloned repo; omit `TUIKBRAIN_PG_PASSWORD` to use the local default `tuikbrain`. `tuikbrain init` enables `vector` and `pg_trgm` automatically.)*
+
+#### Option B: Native PostgreSQL (Ubuntu / Debian VPS)
 
 ```bash
 # Ubuntu 24.04 (PostgreSQL 16); on older Ubuntu/Debian, replace 16 with your Postgres version
@@ -175,9 +188,9 @@ sudo -u postgres psql -d tuikbrain -c "CREATE EXTENSION IF NOT EXISTS vector; CR
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 
-git clone https://github.com/Tuik-AI/tuikbrain.git
-cd tuikbrain
-uv tool install --force --editable .
+uv tool install tuikbrain
+# Or from source for development:
+# git clone https://github.com/Tuik-AI/tuikbrain.git && cd tuikbrain && uv tool install --force --editable .
 
 mkdir -p ~/.tuikbrain
 cat > ~/.tuikbrain/.env <<'EOF'

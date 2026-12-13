@@ -1,0 +1,39 @@
+# One-command PostgreSQL 16 + pgvector database for Tuik Brain.
+#
+# Quick start:
+#   docker compose up -d
+#
+# Then set in ~/.tuikbrain/.env:
+#   TUIKBRAIN_DB_URL=postgresql://tuikbrain:tuikbrain@127.0.0.1:5432/tuikbrain
+#
+# Customize password/port anytime via environment variables:
+#   TUIKBRAIN_PG_PASSWORD=pick_a_strong_password TUIKBRAIN_PG_PORT=5432 docker compose up -d
+#
+# Note: binds strictly to 127.0.0.1 so Postgres is never exposed publicly.
+# `tuikbrain init` automatically enables the `vector` and `pg_trgm` extensions on first run.
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: tuikbrain-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${TUIKBRAIN_PG_USER:-tuikbrain}
+      POSTGRES_PASSWORD: ${TUIKBRAIN_PG_PASSWORD:-tuikbrain}
+      POSTGRES_DB: ${TUIKBRAIN_PG_DB:-tuikbrain}
+    ports:
+      - "127.0.0.1:${TUIKBRAIN_PG_PORT:-5432}:5432"
+    volumes:
+      - tuikbrain_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test:
+        [
+          "CMD-SHELL",
+          "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}",
+        ]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+volumes:
+  tuikbrain_pgdata:
