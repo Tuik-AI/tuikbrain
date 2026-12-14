@@ -306,6 +306,48 @@ def _resolve_db_cfg(vault_root: Path, cfg: BrainConfig | None = None) -> BrainCo
     return None
 
 
+def _load_suppressed_rows(
+    conn: Any,
+    slugs: set[str],
+    emails: set[str],
+    ext_ids: set[str],
+) -> None:
+    buckets = {"slug": slugs, "email": emails, "external_id": ext_ids}
+    for row in conn.execute("SELECT kind, value FROM suppressed_items").fetchall():
+        kind = str(row["kind"] or "").strip().lower()
+        val = str(row["value"] or "").strip().lower()
+        if val and kind in buckets:
+            buckets[kind].add(val)
+
+
+def _load_deleted_page_suppressions(
+    conn: Any,
+    slugs: set[str],
+    emails: set[str],
+    ext_ids: set[str],
+) -> None:
+    for row in conn.execute(
+        "SELECT slug, page_type, source_origin, frontmatter, content FROM pages WHERE deleted_at IS NOT NULL"
+    ).fetchall():
+        rslug = str(row["slug"] or "").strip().lower()
+        if rslug:
+            slugs.add(rslug)
+        fm = row.get("frontmatter") or {}
+        src = str(fm.get("source") or row.get("source_origin") or "").strip().lower()
+        ext = str(fm.get("external_id") or fm.get("source_uid") or "").strip().lower()
+        if ext:
+            ext_ids.update(_suppressed_ext_keys(src, ext))
+        if str(row.get("page_type") or "").lower() == "person" or rslug.startswith("people/"):
+            emails.update(
+                extract_person_emails(
+                    fm,
+                    str(row.get("content") or ""),
+                    page_type="person",
+                    slug=rslug,
+                )
+            )
+
+
 def _load_db_state(
     cfg: BrainConfig,
 ) -> tuple[set[str], set[str], set[str], dict[tuple[str, str], tuple[str, str, str]]]:
@@ -315,37 +357,8 @@ def _load_db_state(
     ingested: dict[tuple[str, str], tuple[str, str, str]] = {}
     with get_conn(cfg) as conn:
         ensure_ingest_state_tables(conn)
-        for row in conn.execute("SELECT kind, value FROM suppressed_items").fetchall():
-            kind = str(row["kind"] or "").strip().lower()
-            val = str(row["value"] or "").strip().lower()
-            if not val:
-                continue
-            if kind == "slug":
-                slugs.add(val)
-            elif kind == "email":
-                emails.add(val)
-            elif kind == "external_id":
-                ext_ids.add(val)
-        for row in conn.execute(
-            "SELECT slug, page_type, source_origin, frontmatter, content FROM pages WHERE deleted_at IS NOT NULL"
-        ).fetchall():
-            rslug = str(row["slug"] or "").strip().lower()
-            if rslug:
-                slugs.add(rslug)
-            fm = row.get("frontmatter") or {}
-            src = str(fm.get("source") or row.get("source_origin") or "").strip().lower()
-            ext = str(fm.get("external_id") or fm.get("source_uid") or "").strip().lower()
-            if ext:
-                ext_ids.update(_suppressed_ext_keys(src, ext))
-            if str(row.get("page_type") or "").lower() == "person" or rslug.startswith("people/"):
-                emails.update(
-                    extract_person_emails(
-                        fm,
-                        str(row.get("content") or ""),
-                        page_type="person",
-                        slug=rslug,
-                    )
-                )
+        _load_suppressed_rows(conn, slugs, emails, ext_ids)
+        _load_deleted_page_suppressions(conn, slugs, emails, ext_ids)
         for row in conn.execute(
             "SELECT source, external_id, page_slug, remote_updated_at, content_fingerprint FROM ingested_items"
         ).fetchall():
@@ -527,6 +540,38 @@ def clear_suppression(
             active.suppressed_emails.discard(em)
 
 
+def _resolve_rel_slug(slug_hint: str, expected_rel_path: str | None) -> str:
+    rel_slug = slug_hint.strip().lower()
+    if rel_slug or not expected_rel_path:
+        return rel_slug
+    norm_rel = expected_rel_path.strip().replace("\\", "/")
+    return (norm_rel[:-3] if norm_rel.lower().endswith(".md") else norm_rel).lower()
+
+
+def _ingested_record_matches(
+    vault_root: Path,
+    state: _IngestSessionState,
+    rec: tuple[str, str, str],
+    *,
+    remote_updated_at: str,
+    content_fingerprint: str,
+    expected_rel_path: str | None,
+) -> bool:
+    saved_slug, saved_updated, saved_fp = rec
+    if saved_slug and saved_slug.lower() in state.suppressed_slugs:
+        return True
+    if remote_updated_at and saved_updated != str(remote_updated_at):
+        return False
+    if content_fingerprint and saved_fp != str(content_fingerprint):
+        return False
+    check_rel = expected_rel_path or (f"{saved_slug}.md" if saved_slug else None)
+    if check_rel:
+        check_path = (vault_root / check_rel).resolve()
+        if not check_path.is_relative_to(vault_root) or not check_path.exists():
+            return False
+    return True
+
+
 def should_skip_ingested(
     cfg: BrainConfig,
     *,
@@ -542,10 +587,7 @@ def should_skip_ingested(
     if not src or not ext:
         return False
     vault_root = cfg.vault_path.resolve()
-    rel_slug = slug_hint.strip().lower()
-    if not rel_slug and expected_rel_path:
-        norm_rel = expected_rel_path.strip().replace("\\", "/")
-        rel_slug = (norm_rel[:-3] if norm_rel.lower().endswith(".md") else norm_rel).lower()
+    rel_slug = _resolve_rel_slug(slug_hint, expected_rel_path)
     if is_suppressed_item(
         vault_root,
         rel_slug=rel_slug,
@@ -558,19 +600,14 @@ def should_skip_ingested(
     rec = state.ingested.get((src, ext))
     if rec is None:
         return False
-    saved_slug, saved_updated, saved_fp = rec
-    if saved_slug and saved_slug.lower() in state.suppressed_slugs:
-        return True
-    if remote_updated_at and saved_updated != str(remote_updated_at):
-        return False
-    if content_fingerprint and saved_fp != str(content_fingerprint):
-        return False
-    check_rel = expected_rel_path or (f"{saved_slug}.md" if saved_slug else None)
-    if check_rel:
-        check_path = (vault_root / check_rel).resolve()
-        if not check_path.is_relative_to(vault_root) or not check_path.exists():
-            return False
-    return True
+    return _ingested_record_matches(
+        vault_root,
+        state,
+        rec,
+        remote_updated_at=remote_updated_at,
+        content_fingerprint=content_fingerprint,
+        expected_rel_path=expected_rel_path,
+    )
 
 
 def mark_ingested(

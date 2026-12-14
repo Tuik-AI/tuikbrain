@@ -114,3 +114,7 @@ explicit_package_bases = true
 warn_return_any = true
 warn_unused_ignores = true
 ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+module = ["yaml", "yaml.*"]
+ignore_missing_imports = true

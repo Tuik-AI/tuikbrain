@@ -102,6 +102,102 @@ def extract_deterministic_links(
     return {"edges_added": len(added), "edges": added}
 
 
+def _resolve_reclassification_target(
+    cfg: BrainConfig,
+    schema: Any,
+    item: Any,
+) -> tuple[str, str, str, str, Path, Path] | None:
+    """Validate one LLM reclassification proposal and return safe source/destination paths."""
+    if not isinstance(item, dict):
+        return None
+    old_slug = str(item.get("slug") or "").strip()
+    raw_target = str(item.get("target_type") or "").strip()
+    conf = float(item.get("confidence") or 0.0)
+    reason = str(item.get("reason") or "").strip()
+    if not old_slug or not old_slug.startswith("notes/") or conf < 0.85:
+        return None
+    if Path(old_slug).name.startswith("dream-log-"):
+        return None
+    target_type = schema.resolve_type(raw_target)
+    if not target_type or target_type in {"note", "media"}:
+        return None
+
+    try:
+        old_path = _safe_vault_path(cfg.vault_path, f"{old_slug}.md")
+    except ValueError:
+        return None
+    if not old_path.exists():
+        return None
+
+    new_slug = f"{schema.folder_for(target_type)}/{Path(old_slug).name}"
+    try:
+        new_path = _safe_vault_path(cfg.vault_path, f"{new_slug}.md")
+    except ValueError:
+        return None
+    if new_path.exists() or new_slug == old_slug:
+        return None
+    return old_slug, new_slug, target_type, reason, old_path, new_path
+
+
+def _apply_note_reclassification(
+    cfg: BrainConfig,
+    *,
+    old_slug: str,
+    new_slug: str,
+    target_type: str,
+    old_path: Path,
+    new_path: Path,
+) -> None:
+    """Snapshot, move a reclassified note, migrate its DB edges, and re-index it."""
+    raw = old_path.read_text(encoding="utf-8")
+    fm, body = parse_markdown(raw)
+    title = str(fm.get("title") or Path(old_slug).stem)
+    snapshot_page_version(
+        cfg,
+        slug=old_slug,
+        title=title,
+        page_type="note",
+        raw_markdown=raw,
+        reason="pre-dream-reclassify",
+    )
+    fm["type"] = target_type
+    new_path.parent.mkdir(parents=True, exist_ok=True)
+    new_path.write_text(serialize_markdown(fm, body), encoding="utf-8")
+    old_path.unlink(missing_ok=True)
+
+    with get_conn(cfg) as conn:
+        with conn.cursor() as cur:
+            cur.execute("UPDATE pages SET deleted_at = NOW() WHERE slug = %s", (old_slug,))
+            cur.execute(
+                """
+                UPDATE edges SET source_slug = %s
+                WHERE source_slug = %s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM edges e2
+                      WHERE e2.source_slug = %s
+                        AND e2.target_slug = edges.target_slug
+                        AND e2.relation = edges.relation
+                  )
+                """,
+                (new_slug, old_slug, new_slug),
+            )
+            cur.execute(
+                """
+                UPDATE edges SET target_slug = %s
+                WHERE target_slug = %s
+                  AND NOT EXISTS (
+                      SELECT 1 FROM edges e2
+                      WHERE e2.source_slug = edges.source_slug
+                        AND e2.target_slug = %s
+                        AND e2.relation = edges.relation
+                  )
+                """,
+                (new_slug, old_slug, new_slug),
+            )
+        conn.commit()
+    sync_single_file(cfg, new_path, embed=True, force=True)
+
+
 def _reclassify_misfiled_notes(
     cfg: BrainConfig,
     classifications: list[dict[str, Any]],
@@ -115,37 +211,10 @@ def _reclassify_misfiled_notes(
     moved: list[dict[str, str]] = []
 
     for item in classifications:
-        if not isinstance(item, dict):
+        resolved = _resolve_reclassification_target(cfg, schema, item)
+        if resolved is None:
             continue
-        old_slug = str(item.get("slug") or "").strip()
-        raw_target = str(item.get("target_type") or "").strip()
-        conf = float(item.get("confidence") or 0.0)
-        reason = str(item.get("reason") or "").strip()
-        if not old_slug or not old_slug.startswith("notes/") or conf < 0.85:
-            continue
-        # Never move system dream logs or explicit voice transcripts out of notes unless meeting/idea
-        if Path(old_slug).name.startswith("dream-log-"):
-            continue
-        target_type = schema.resolve_type(raw_target)
-        if not target_type or target_type in {"note", "media"}:
-            continue
-
-        try:
-            old_path = _safe_vault_path(cfg.vault_path, f"{old_slug}.md")
-        except ValueError:
-            continue
-        if not old_path.exists():
-            continue
-
-        target_folder = schema.folder_for(target_type)
-        new_slug = f"{target_folder}/{Path(old_slug).name}"
-        try:
-            new_path = _safe_vault_path(cfg.vault_path, f"{new_slug}.md")
-        except ValueError:
-            continue
-        if new_path.exists() or new_slug == old_slug:
-            continue
-
+        old_slug, new_slug, target_type, reason, old_path, new_path = resolved
         if not apply:
             moved.append(
                 {
@@ -158,53 +227,14 @@ def _reclassify_misfiled_notes(
             )
             continue
 
-        raw = old_path.read_text(encoding="utf-8")
-        fm, body = parse_markdown(raw)
-        title = str(fm.get("title") or Path(old_slug).stem)
-        snapshot_page_version(
+        _apply_note_reclassification(
             cfg,
-            slug=old_slug,
-            title=title,
-            page_type="note",
-            raw_markdown=raw,
-            reason="pre-dream-reclassify",
+            old_slug=old_slug,
+            new_slug=new_slug,
+            target_type=target_type,
+            old_path=old_path,
+            new_path=new_path,
         )
-        fm["type"] = target_type
-        new_path.parent.mkdir(parents=True, exist_ok=True)
-        new_path.write_text(serialize_markdown(fm, body), encoding="utf-8")
-        old_path.unlink(missing_ok=True)
-
-        with get_conn(cfg) as conn:
-            with conn.cursor() as cur:
-                cur.execute("UPDATE pages SET deleted_at = NOW() WHERE slug = %s", (old_slug,))
-                cur.execute(
-                    """
-                    UPDATE edges SET source_slug = %s
-                    WHERE source_slug = %s
-                      AND NOT EXISTS (
-                          SELECT 1 FROM edges e2
-                          WHERE e2.source_slug = %s
-                            AND e2.target_slug = edges.target_slug
-                            AND e2.relation = edges.relation
-                      )
-                    """,
-                    (new_slug, old_slug, new_slug),
-                )
-                cur.execute(
-                    """
-                    UPDATE edges SET target_slug = %s
-                    WHERE target_slug = %s
-                      AND NOT EXISTS (
-                          SELECT 1 FROM edges e2
-                          WHERE e2.source_slug = edges.source_slug
-                            AND e2.target_slug = %s
-                            AND e2.relation = edges.relation
-                      )
-                    """,
-                    (new_slug, old_slug, new_slug),
-                )
-            conn.commit()
-        sync_single_file(cfg, new_path, embed=True, force=True)
         moved.append(
             {
                 "from": old_slug,
@@ -478,6 +508,36 @@ def _write_dream_log_note(
     return log_slug
 
 
+def _apply_dream_synthesis(
+    cfg: BrainConfig,
+    *,
+    parsed: dict[str, Any],
+    recent_pages: list[dict[str, Any]],
+    known_entities: list[dict[str, Any]],
+    apply: bool,
+    auto_fix_types: bool,
+) -> tuple[int, int, int, list[dict[str, Any]], list[dict[str, Any]], list[dict[str, str]]]:
+    """Persist structured LLM dream synthesis outputs inside one DB transaction."""
+    llm_links_added = 0
+    timeline_added = 0
+    loops_added = 0
+    valid_slugs = {str(p["slug"]) for p in recent_pages} | {str(e["slug"]) for e in known_entities}
+    if apply:
+        with get_conn(cfg) as conn:
+            llm_links_added = _insert_dream_relationships(conn, parsed.get("relationships") or [], valid_slugs)
+            timeline_added = _insert_dream_timeline_facts(conn, parsed.get("timeline_facts") or [], valid_slugs)
+            loops_added = _insert_dream_open_loops(conn, parsed.get("open_loops") or [], valid_slugs)
+            conn.commit()
+    contradictions = [c for c in (parsed.get("contradictions") or []) if isinstance(c, dict)]
+    emergent_themes = [t for t in (parsed.get("themes") or []) if isinstance(t, dict)]
+    type_moves = (
+        _reclassify_misfiled_notes(cfg, parsed.get("reclassifications") or [], apply=apply)
+        if auto_fix_types
+        else []
+    )
+    return llm_links_added, timeline_added, loops_added, contradictions, emergent_themes, type_moves
+
+
 def run_dream(
     cfg: BrainConfig,
     *,
@@ -518,22 +578,22 @@ def run_dream(
         if warning:
             warnings.append(warning)
         if parsed:
-            valid_slugs = {str(p["slug"]) for p in recent_pages} | {str(e["slug"]) for e in known_entities}
-            if apply:
-                with get_conn(cfg) as conn:
-                    llm_links_added = _insert_dream_relationships(conn, parsed.get("relationships") or [], valid_slugs)
-                    timeline_added = _insert_dream_timeline_facts(conn, parsed.get("timeline_facts") or [], valid_slugs)
-                    loops_added = _insert_dream_open_loops(conn, parsed.get("open_loops") or [], valid_slugs)
-                    conn.commit()
-            contradictions = [c for c in (parsed.get("contradictions") or []) if isinstance(c, dict)]
-            emergent_themes = [t for t in (parsed.get("themes") or []) if isinstance(t, dict)]
-            if auto_fix_types:
-                type_moves = _reclassify_misfiled_notes(
-                    cfg,
-                    parsed.get("reclassifications") or [],
-                    apply=apply,
-                )
-    elif recent_pages and not cfg.openrouter_api_key:
+            (
+                llm_links_added,
+                timeline_added,
+                loops_added,
+                contradictions,
+                emergent_themes,
+                type_moves,
+            ) = _apply_dream_synthesis(
+                cfg,
+                parsed=parsed,
+                recent_pages=recent_pages,
+                known_entities=known_entities,
+                apply=apply,
+                auto_fix_types=auto_fix_types,
+            )
+    elif recent_pages:
         warnings.append("AI synthesis skipped; deterministic link extraction ran cleanly.")
 
     log_slug = ""

@@ -84,9 +84,44 @@ _UPSTREAM_5XX_HINTS = (
 )
 
 
+_FRIENDLY_ERROR_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
+    (
+        _AUTH_HINTS,
+        "your app sign-in looks expired or disconnected. Tap /connect to sign in again.",
+    ),
+    (
+        _RATE_LIMIT_HINTS,
+        "the connected service is briefly busy. Please try again in a minute.",
+    ),
+    (
+        _NETWORK_HINTS,
+        "the connection briefly dropped. Please try again in a few seconds.",
+    ),
+    (
+        _DB_HINTS,
+        "your brain storage is momentarily busy. Please try again in a moment.",
+    ),
+    (
+        _UPSTREAM_5XX_HINTS,
+        "one of the connected services is temporarily unavailable. Please try again shortly.",
+    ),
+)
+
+
 def is_technical_error_text(text: str) -> bool:
     """Return True if text contains raw technical error strings unsuitable for non-technical users."""
     return bool(_TECH_JARGON_RE.search(text or ""))
+
+
+def _is_clean_user_message(exc_or_text: BaseException | str, raw: str) -> bool:
+    """Return True when a ValueError or string is already safe plain-English user copy."""
+    return (
+        bool(raw)
+        and len(raw) <= 220
+        and isinstance(exc_or_text, (ValueError, str))
+        and "\n" not in raw
+        and not is_technical_error_text(raw)
+    )
 
 
 def friendly_error_message(
@@ -103,44 +138,11 @@ def friendly_error_message(
     low = raw.lower()
     prefix = f"Couldn't {context} right now — " if context else ""
 
-    if any(hint in low for hint in _AUTH_HINTS):
-        return (
-            f"{prefix}your app sign-in looks expired or disconnected. "
-            "Tap /connect to sign in again."
-        )
+    for hints, guidance in _FRIENDLY_ERROR_RULES:
+        if any(hint in low for hint in hints):
+            return f"{prefix}{guidance}"
 
-    if any(hint in low for hint in _RATE_LIMIT_HINTS):
-        return (
-            f"{prefix}the connected service is briefly busy. "
-            "Please try again in a minute."
-        )
-
-    if any(hint in low for hint in _NETWORK_HINTS):
-        return (
-            f"{prefix}the connection briefly dropped. "
-            "Please try again in a few seconds."
-        )
-
-    if any(hint in low for hint in _DB_HINTS):
-        return (
-            f"{prefix}your brain storage is momentarily busy. "
-            "Please try again in a moment."
-        )
-
-    if any(hint in low for hint in _UPSTREAM_5XX_HINTS):
-        return (
-            f"{prefix}one of the connected services is temporarily unavailable. "
-            "Please try again shortly."
-        )
-
-    # Preserve already-clean plain-English ValueError / user-facing messages
-    if (
-        raw
-        and len(raw) <= 220
-        and not is_technical_error_text(raw)
-        and isinstance(exc_or_text, (ValueError, str))
-        and "\n" not in raw
-    ):
+    if _is_clean_user_message(exc_or_text, raw):
         return raw
 
     if context:

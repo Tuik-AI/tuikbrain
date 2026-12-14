@@ -184,64 +184,73 @@ async def _pull_fireflies_mcp_transcripts(limit: int = 20) -> list[dict[str, Any
             return detailed
 
 
-def _write_fireflies_transcripts(cfg: BrainConfig, transcripts: list[dict[str, Any]]) -> int:
-    written = 0
-    for t in transcripts:
-        tid = str(t.get("id") or "")
-        title = str(t.get("title") or "Meeting").strip()
-        date_str = str(t.get("dateString") or t.get("date") or "")
-        participants = list(t.get("participants") or [])
-        summary = t.get("summary") or {}
-        if isinstance(summary, str):
-            overview = summary
-            actions = ""
-        else:
-            overview = str(summary.get("overview") or summary.get("short_summary") or "").strip()
-            actions = summary.get("action_items") or ""
-        stem = slugify(f"{date_str[:10]}-{title[:48]}-{tid[:8] or written}")
-        fp = stable_content_fingerprint([title, date_str, participants, overview, actions])
-        if tid and should_skip_ingested(
+def _extract_fireflies_summary(summary: Any) -> tuple[str, Any]:
+    if isinstance(summary, str):
+        return summary, ""
+    summary_dict = summary or {}
+    overview = str(summary_dict.get("overview") or summary_dict.get("short_summary") or "").strip()
+    return overview, summary_dict.get("action_items") or ""
+
+
+def _write_one_fireflies_transcript(cfg: BrainConfig, t: dict[str, Any], fallback_idx: int) -> bool:
+    tid = str(t.get("id") or "")
+    title = str(t.get("title") or "Meeting").strip()
+    date_str = str(t.get("dateString") or t.get("date") or "")
+    participants = list(t.get("participants") or [])
+    overview, actions = _extract_fireflies_summary(t.get("summary"))
+
+    stem = slugify(f"{date_str[:10]}-{title[:48]}-{tid[:8] or fallback_idx}")
+    fp = stable_content_fingerprint([title, date_str, participants, overview, actions])
+    if tid and should_skip_ingested(
+        cfg,
+        source="fireflies",
+        external_id=tid,
+        content_fingerprint=fp,
+        expected_rel_path=f"meetings/{stem}.md",
+    ):
+        return False
+    fm = {
+        "type": "meeting",
+        "title": title,
+        "source": "fireflies",
+        "date": date_str,
+        "attendees": participants,
+        "external_id": tid,
+    }
+    parts = [
+        f"# {title}",
+        "",
+        f"- **Date:** {date_str}",
+        f"- **Participants:** {', '.join(str(p) for p in participants)}",
+    ]
+    if overview:
+        parts.extend(["", "## Summary", overview])
+    if actions:
+        parts.extend(["", "## Action Items", str(actions).strip()])
+    written_path = write_vault_note(cfg.vault_path, "meetings", stem, fm, "\n".join(parts) + "\n", cfg=cfg)
+    if tid:
+        mark_ingested(
             cfg,
             source="fireflies",
             external_id=tid,
+            page_slug=f"meetings/{stem}",
             content_fingerprint=fp,
-            expected_rel_path=f"meetings/{stem}.md",
-        ):
-            continue
-        fm = {
-            "type": "meeting",
-            "title": title,
-            "source": "fireflies",
-            "date": date_str,
-            "attendees": participants,
-            "external_id": tid,
-        }
-        parts = [
-            f"# {title}",
-            "",
-            f"- **Date:** {date_str}",
-            f"- **Participants:** {', '.join(str(p) for p in participants)}",
-        ]
-        if overview:
-            parts.extend(["", "## Summary", overview])
-        if actions:
-            parts.extend(["", "## Action Items", str(actions).strip()])
-        written_path = write_vault_note(cfg.vault_path, "meetings", stem, fm, "\n".join(parts) + "\n", cfg=cfg)
-        if tid:
-            mark_ingested(
-                cfg,
-                source="fireflies",
-                external_id=tid,
-                page_slug=f"meetings/{stem}",
-                content_fingerprint=fp,
-            )
-        if written_path is not None:
-            att_objs = [
-                {"name": str(p) if "@" not in str(p) else "", "email": str(p) if "@" in str(p) else ""}
-                for p in participants
-                if p
-            ]
-            ensure_attendee_person_stubs(cfg.vault_path, att_objs, source="fireflies", cfg=cfg)
+        )
+    if written_path is None:
+        return False
+    att_objs = [
+        {"name": str(p) if "@" not in str(p) else "", "email": str(p) if "@" in str(p) else ""}
+        for p in participants
+        if p
+    ]
+    ensure_attendee_person_stubs(cfg.vault_path, att_objs, source="fireflies", cfg=cfg)
+    return True
+
+
+def _write_fireflies_transcripts(cfg: BrainConfig, transcripts: list[dict[str, Any]]) -> int:
+    written = 0
+    for t in transcripts:
+        if _write_one_fireflies_transcript(cfg, t, written):
             written += 1
     return written
 

@@ -585,6 +585,63 @@ def _hit_from_candidate(c: dict[str, Any], score: float) -> SearchHit:
     )
 
 
+def _embed_search_query(
+    ai: OpenRouterClient | None,
+    *,
+    query: str | None,
+    image: str | None,
+    has_text_query: bool,
+) -> list[float] | None:
+    if not ai:
+        return None
+    try:
+        return ai.embed_query(text=query, image=image)
+    except ProviderCreditsError:
+        raise
+    except Exception as exc:
+        if not has_text_query:
+            raise
+        logger.warning("Query embedding failed; falling back to keyword search: %s", exc)
+        return None
+
+
+def _rerank_search_candidates(
+    cfg: BrainConfig,
+    ai: OpenRouterClient | None,
+    *,
+    query: str | None,
+    image: str | None,
+    ordered: list[dict[str, Any]],
+    limit: int,
+) -> tuple[SearchResponse | None, bool]:
+    if not (ai and query and query.strip() and len(ordered) > 1):
+        return None, False
+    top_pool = ordered[: min(25, len(ordered))]
+    docs = [f"[{c['page_type']}] {c['title']} ({c['slug']})\n{c['snippet']}" for c in top_pool]
+    ranked_idx, reranked_ok = ai.rerank(query, docs, top_n=limit)
+    if not (reranked_ok and ranked_idx):
+        return None, reranked_ok
+
+    reranked_hits: list[SearchHit] = []
+    seen: set[int] = set()
+    for idx, rscore in ranked_idx:
+        if idx in seen or idx >= len(top_pool):
+            continue
+        seen.add(idx)
+        reranked_hits.append(_hit_from_candidate(top_pool[idx], rscore))
+    return (
+        SearchResponse(
+            query=query or "",
+            image=image,
+            reranked=True,
+            hits=_attach_hit_disambiguation(cfg, reranked_hits[:limit]),
+            total_matches=len(ordered),
+            complete=len(ordered) <= limit,
+        ),
+        True,
+    )
+
+
 def search(
     cfg: BrainConfig,
     *,
@@ -606,19 +663,8 @@ def search(
     ai = OpenRouterClient(cfg) if cfg.openrouter_api_key else None
     candidates: dict[str, dict[str, Any]] = {}
     rrf_k = 60
-    has_text_query = bool(query and query.strip())
-
-    q_vec: list[float] | None = None
-    if ai:
-        try:
-            q_vec = ai.embed_query(text=query, image=image)
-        except ProviderCreditsError:
-            raise
-        except Exception as exc:
-            if not has_text_query:
-                raise
-            logger.warning("Query embedding failed; falling back to keyword search: %s", exc)
-            q_vec = None
+    q_clean = query.strip() if query else ""
+    q_vec = _embed_search_query(ai, query=query, image=image, has_text_query=bool(q_clean))
 
     with get_conn(cfg) as conn:
         if q_vec is not None:
@@ -628,10 +674,10 @@ def search(
                 modality=modality, limit=limit, rrf_k=rrf_k, candidates=candidates,
                 q_vec=q_vec,
             )
-        if query and query.strip():
+        if q_clean:
             _search_keyword_arm(
                 conn, cfg, schema,
-                q_clean=query.strip(), resolved_type=resolved_type,
+                q_clean=q_clean, resolved_type=resolved_type,
                 modality=modality, limit=limit, rrf_k=rrf_k, candidates=candidates,
             )
         _expand_graph_neighbors(
@@ -639,27 +685,11 @@ def search(
         )
 
     ordered = sorted(candidates.values(), key=lambda c: c["rrf"], reverse=True)
-    reranked_ok = False
-    if ai and query and query.strip() and len(ordered) > 1:
-        top_pool = ordered[: min(25, len(ordered))]
-        docs = [f"[{c['page_type']}] {c['title']} ({c['slug']})\n{c['snippet']}" for c in top_pool]
-        ranked_idx, reranked_ok = ai.rerank(query, docs, top_n=limit)
-        if reranked_ok and ranked_idx:
-            reranked_hits: list[SearchHit] = []
-            seen: set[int] = set()
-            for idx, rscore in ranked_idx:
-                if idx in seen or idx >= len(top_pool):
-                    continue
-                seen.add(idx)
-                reranked_hits.append(_hit_from_candidate(top_pool[idx], rscore))
-            return SearchResponse(
-                query=query or "",
-                image=image,
-                reranked=True,
-                hits=_attach_hit_disambiguation(cfg, reranked_hits[:limit]),
-                total_matches=len(ordered),
-                complete=len(ordered) <= limit,
-            )
+    reranked_resp, reranked_ok = _rerank_search_candidates(
+        cfg, ai, query=query, image=image, ordered=ordered, limit=limit
+    )
+    if reranked_resp is not None:
+        return reranked_resp
 
     hits = [_hit_from_candidate(c, c["rrf"]) for c in ordered[:limit]]
     return SearchResponse(

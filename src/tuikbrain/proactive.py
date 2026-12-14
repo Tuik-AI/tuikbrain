@@ -313,6 +313,28 @@ def run_pre_meeting_briefs(
     }
 
 
+def _entity_matches_event(
+    ent: dict[str, Any],
+    *,
+    att_emails: set[str],
+    att_names: set[str],
+    inferred_cos: set[str],
+    title_low: str,
+) -> bool:
+    et_low = str(ent["title"]).strip().lower()
+    fm = ent.get("frontmatter") or {}
+    ent_emails = {str(fm.get("email") or "").lower()} | {
+        str(x).lower() for x in (fm.get("emails") or []) if x
+    }
+    ent_emails.discard("")
+    return bool(
+        (ent_emails & att_emails)
+        or (et_low in att_names)
+        or (et_low in inferred_cos)
+        or (len(et_low) >= 4 and re.search(rf"\b{re.escape(et_low)}\b", title_low))
+    )
+
+
 def _match_event_entities(
     ev: dict[str, Any],
     entity_rows: list[dict[str, Any]],
@@ -327,23 +349,17 @@ def _match_event_entities(
         if c
     }
     title_low = str(ev["summary"]).lower()
-
-    matched: list[dict[str, Any]] = []
-    for ent in entity_rows:
-        et_low = str(ent["title"]).strip().lower()
-        fm = ent.get("frontmatter") or {}
-        ent_emails = {str(fm.get("email") or "").lower()} | {
-            str(x).lower() for x in (fm.get("emails") or []) if x
-        }
-        ent_emails.discard("")
-        if (
-            (ent_emails & att_emails)
-            or (et_low in att_names)
-            or (et_low in inferred_cos)
-            or (len(et_low) >= 4 and re.search(rf"\b{re.escape(et_low)}\b", title_low))
-        ):
-            matched.append(ent)
-    return matched
+    return [
+        ent
+        for ent in entity_rows
+        if _entity_matches_event(
+            ent,
+            att_emails=att_emails,
+            att_names=att_names,
+            inferred_cos=inferred_cos,
+            title_low=title_low,
+        )
+    ]
 
 
 def _escape_like(text: str) -> str:
@@ -404,6 +420,21 @@ def _collect_meeting_context(
     return past_notes, open_promises
 
 
+def _format_pre_meeting_entity_line(me: dict[str, Any]) -> str:
+    fm = me.get("frontmatter") or {}
+    role_bits = [str(fm.get("role") or "").strip(), str(fm.get("company") or "").strip()]
+    role_str = " at ".join(b for b in role_bits if b)
+    snip = _brief_snippet(str(me.get("content") or ""), 150)
+    label = f"*{me['title']}*" + (f" ({role_str})" if role_str else "")
+    return f"• {label}: {snip}" if snip else f"• {label}"
+
+
+def _format_pre_meeting_promise_line(op: dict[str, Any]) -> str:
+    who = "Waiting on them" if op.get("owner") == "them" else "Your action"
+    due = f", due {op['due_date']}" if op.get("due_date") else ""
+    return f"• {op['title']} ({who}{due})"
+
+
 def _render_pre_meeting_card(
     ev: dict[str, Any],
     mins_until: int,
@@ -420,27 +451,19 @@ def _render_pre_meeting_card(
 
     if matched_entities:
         card.append("\n🗂️ *Who & Context from Your Brain:*")
-        for me in matched_entities[:4]:
-            fm = me.get("frontmatter") or {}
-            role_bits = [str(fm.get("role") or "").strip(), str(fm.get("company") or "").strip()]
-            role_str = " at ".join([b for b in role_bits if b])
-            snip = _brief_snippet(str(me.get("content") or ""), 150)
-            label = f"*{me['title']}*" + (f" ({role_str})" if role_str else "")
-            card.append(f"• {label}: {snip}" if snip else f"• {label}")
+        card.extend(_format_pre_meeting_entity_line(me) for me in matched_entities[:4])
 
     if past_notes:
         card.append("\n🕘 *Recent History:*")
-        for pn in past_notes[:3]:
-            card.append(f"• {pn['title']}")
+        card.extend(f"• {pn['title']}" for pn in past_notes[:3])
 
     if open_promises:
         card.append("\n✅ *Open Follow-Ups Together:*")
-        for op in open_promises[:4]:
-            who = "Waiting on them" if op.get("owner") == "them" else "Your action"
-            due = f", due {op['due_date']}" if op.get("due_date") else ""
-            card.append(f"• {op['title']} ({who}{due})")
+        card.extend(_format_pre_meeting_promise_line(op) for op in open_promises[:4])
 
     return "\n".join(card)
+
+
 def _last_ingest_error(ingest_status: dict[str, Any], key: str) -> str:
     entry = ingest_status.get(key)
     if isinstance(entry, dict) and str(entry.get("status") or "").lower() in {"error", "partial_error"}:
@@ -826,6 +849,45 @@ def _format_connection_summary(
     return f"✅ *App Connections Healthy:* {ok_names} all syncing normally."
 
 
+def _load_ingest_status_cursor(cfg: BrainConfig) -> dict[str, Any]:
+    try:
+        ingest_status, _ = get_cursor(cfg, "ingest:last_status")
+    except Exception:
+        return {}
+    return ingest_status if isinstance(ingest_status, dict) else {}
+
+
+def _select_connections_to_alert(
+    broken: list[dict[str, Any]],
+    last_alerted: dict[str, int],
+    *,
+    alert_only: bool,
+    now_ts: int,
+    cooldown_s: int,
+    want_reconnect_links: bool,
+) -> list[dict[str, Any]]:
+    broken_names = {b["provider"] for b in broken}
+    for k in list(last_alerted.keys()):
+        if k not in broken_names:
+            last_alerted.pop(k, None)
+
+    to_alert: list[dict[str, Any]] = []
+    for b in broken:
+        if alert_only and b.get("transient"):
+            continue
+        prev = last_alerted.get(b["provider"], 0)
+        if alert_only and now_ts - prev < cooldown_s:
+            continue
+        if want_reconnect_links and not b.get("reconnect_url"):
+            url = _build_reconnect_url(b)
+            if url:
+                b["reconnect_url"] = url
+        to_alert.append(b)
+        if alert_only:
+            last_alerted[b["provider"]] = now_ts
+    return to_alert
+
+
 def check_connection_health(
     cfg: BrainConfig,
     *,
@@ -839,12 +901,7 @@ def check_connection_health(
         if include_reconnect_links is None
         else bool(include_reconnect_links or generate_reconnect_links)
     )
-    try:
-        ingest_status, _ = get_cursor(cfg, "ingest:last_status")
-    except Exception:
-        ingest_status = {}
-    if not isinstance(ingest_status, dict):
-        ingest_status = {}
+    ingest_status = _load_ingest_status_cursor(cfg)
 
     results: list[dict[str, Any]] = []
     results.extend(_check_openrouter_health(cfg))
@@ -862,27 +919,14 @@ def check_connection_health(
     last_alerted: dict[str, int] = {
         str(k): int(v) for k, v in (cursor_data.get("alerted_at") or {}).items()
     }
-    now_ts = int(time.time())
-    cooldown_s = max(1, cooldown_hours) * 3600
-
-    broken_names = {b["provider"] for b in broken}
-    for k in list(last_alerted.keys()):
-        if k not in broken_names:
-            last_alerted.pop(k, None)
-
-    to_alert: list[dict[str, Any]] = []
-    for b in broken:
-        if alert_only and b.get("transient"):
-            continue
-        prev = last_alerted.get(b["provider"], 0)
-        if not alert_only or (now_ts - prev >= cooldown_s):
-            if want_reconnect_links and not b.get("reconnect_url"):
-                url = _build_reconnect_url(b)
-                if url:
-                    b["reconnect_url"] = url
-            to_alert.append(b)
-            if alert_only:
-                last_alerted[b["provider"]] = now_ts
+    to_alert = _select_connections_to_alert(
+        broken,
+        last_alerted,
+        alert_only=alert_only,
+        now_ts=int(time.time()),
+        cooldown_s=max(1, cooldown_hours) * 3600,
+        want_reconnect_links=want_reconnect_links,
+    )
 
     set_cursor(cfg, "proactive:conn_alerts", {"alerted_at": last_alerted})
     summary_md = _format_connection_summary(results, to_alert, alert_only=alert_only)
@@ -1230,6 +1274,65 @@ def _build_weekly_hygiene_bullets(
     return hygiene_bullets
 
 
+def _build_weekly_health_header(
+    *,
+    days: int,
+    apps_ok: int,
+    apps_total: int,
+    apps_broken: int,
+    open_total: int,
+    duplicates: list[dict[str, Any]],
+    stale_loops: list[dict[str, Any]],
+) -> tuple[str, list[str]]:
+    has_tidy_items = bool(duplicates or stale_loops or apps_broken)
+    if apps_broken > 0:
+        health_badge = "🟠 Needs attention"
+    elif duplicates or stale_loops:
+        health_badge = "🟡 Needs a quick tidy"
+    else:
+        health_badge = "🟢 Great"
+
+    score_parts: list[str] = []
+    if apps_total > 0:
+        score_parts.append(f"*{apps_ok}/{apps_total} apps syncing*")
+    score_parts.append(f"*{open_total} open follow-up{'s' if open_total != 1 else ''}*")
+    if duplicates:
+        score_parts.append(
+            f"*{len(duplicates)} duplicate contact{'s' if len(duplicates) != 1 else ''} ready to merge*"
+        )
+    elif stale_loops:
+        score_parts.append(f"*{len(stale_loops)} older follow-up{'s' if len(stale_loops) != 1 else ''}*")
+
+    health_cta = (
+        '_Reply *"Clean these up"* and I\'ll walk through them with you one by one._'
+        if has_tidy_items
+        else "_Everything is in great shape this week!_"
+    )
+    return health_badge, [
+        f"🗓️ *Your Weekly Brain Review & Tidy-Up (Last {days} Days)*",
+        f"\n🧠 *Brain Health:* {health_badge}",
+        " · ".join(score_parts),
+        health_cta,
+    ]
+
+
+def _format_weekly_captured_lines(
+    week_pages: list[dict[str, Any]],
+    by_cat: dict[str, int],
+) -> list[str]:
+    if not week_pages:
+        return ["\n📈 *Captured This Week:* Quiet week — no new items added."]
+    cat_summary = ", ".join(
+        f"{cnt} {cat.replace('_', ' ')}{'s' if cnt != 1 and not cat.endswith('s') else ''}"
+        for cat, cnt in by_cat.items()
+    )
+    lines = [f"\n📈 *Captured This Week ({len(week_pages)}):* {cat_summary}"]
+    meetings = [p["title"] for p in week_pages if p["page_type"] == "meeting"][:4]
+    if meetings:
+        lines.append("• *Recent Meetings:* " + ", ".join(meetings))
+    return lines
+
+
 def run_weekly_review(
     cfg: BrainConfig,
     *,
@@ -1266,49 +1369,16 @@ def run_weekly_review(
     apps_total = int(conn_health.get("checked_count", 0))
     apps_broken = int(conn_health.get("broken_count", 0))
     apps_ok = max(0, apps_total - apps_broken)
-    has_tidy_items = bool(duplicates or stale_loops or apps_broken)
-    if apps_broken > 0:
-        health_badge = "🟠 Needs attention"
-    elif duplicates or stale_loops:
-        health_badge = "🟡 Needs a quick tidy"
-    else:
-        health_badge = "🟢 Great"
-
-    score_parts: list[str] = []
-    if apps_total > 0:
-        score_parts.append(f"*{apps_ok}/{apps_total} apps syncing*")
-    score_parts.append(f"*{open_total} open follow-up{'s' if open_total != 1 else ''}*")
-    if duplicates:
-        score_parts.append(
-            f"*{len(duplicates)} duplicate contact{'s' if len(duplicates) != 1 else ''} ready to merge*"
-        )
-    elif stale_loops:
-        score_parts.append(f"*{len(stale_loops)} older follow-up{'s' if len(stale_loops) != 1 else ''}*")
-
-    health_cta = (
-        '_Reply *"Clean these up"* and I\'ll walk through them with you one by one._'
-        if has_tidy_items
-        else "_Everything is in great shape this week!_"
+    health_badge, lines = _build_weekly_health_header(
+        days=days,
+        apps_ok=apps_ok,
+        apps_total=apps_total,
+        apps_broken=apps_broken,
+        open_total=open_total,
+        duplicates=duplicates,
+        stale_loops=stale_loops,
     )
-    lines: list[str] = [
-        f"🗓️ *Your Weekly Brain Review & Tidy-Up (Last {days} Days)*",
-        f"\n🧠 *Brain Health:* {health_badge}",
-        " · ".join(score_parts),
-        health_cta,
-    ]
-
-    if week_pages:
-        cat_summary = ", ".join(
-            f"{cnt} {cat.replace('_', ' ')}{'s' if cnt != 1 and not cat.endswith('s') else ''}"
-            for cat, cnt in by_cat.items()
-        )
-        lines.append(f"\n📈 *Captured This Week ({len(week_pages)}):* {cat_summary}")
-        meetings = [p["title"] for p in week_pages if p["page_type"] == "meeting"][:4]
-        if meetings:
-            lines.append("• *Recent Meetings:* " + ", ".join(meetings))
-    else:
-        lines.append("\n📈 *Captured This Week:* Quiet week — no new items added.")
-
+    lines.extend(_format_weekly_captured_lines(week_pages, by_cat))
     lines.append(
         f"\n✅ *Follow-Ups:* *{done_this_week}* completed this week • *{open_total}* currently open"
     )

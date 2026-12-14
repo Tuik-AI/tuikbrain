@@ -84,6 +84,27 @@ def finish_granola_oauth(code_or_url: str) -> dict[str, Any]:
     )
 
 
+def _decode_granola_mcp_items(
+    result: Any,
+    *,
+    fallback: list[dict[str, Any]],
+    tool_name: str,
+) -> list[dict[str, Any]]:
+    raw_text = "\n".join(
+        getattr(c, "text", "") for c in result.content if getattr(c, "type", "") == "text"
+    )
+    try:
+        parsed = json.loads(raw_text)
+    except json.JSONDecodeError as exc:
+        logger.debug("Failed decoding Granola %s payload: %s", tool_name, exc)
+        return fallback
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict):
+        return parsed.get("meetings") or parsed.get("notes") or fallback
+    return fallback
+
+
 async def _pull_granola_mcp_notes() -> list[dict[str, Any]]:
     saved = load_cred("granola_mcp_oauth") or {}
     active_redirect_uri = str(saved.get("registered_redirect_uri") or GRANOLA_OAUTH_REDIRECT_URI)
@@ -103,35 +124,41 @@ async def _pull_granola_mcp_notes() -> list[dict[str, Any]]:
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
             listed = await session.call_tool("list_meetings", {})
-            raw_text = "\n".join(
-                getattr(c, "text", "") for c in listed.content if getattr(c, "type", "") == "text"
-            )
-            meetings: list[dict[str, Any]] = []
-            try:
-                parsed = json.loads(raw_text)
-                if isinstance(parsed, list):
-                    meetings = parsed
-                elif isinstance(parsed, dict):
-                    meetings = parsed.get("meetings") or parsed.get("notes") or []
-            except json.JSONDecodeError as exc:
-                logger.debug("Failed decoding Granola list_meetings payload: %s", exc)
+            meetings = _decode_granola_mcp_items(listed, fallback=[], tool_name="list_meetings")
             ids = [str(m.get("id")) for m in meetings if isinstance(m, dict) and m.get("id")]
             if not ids:
                 return meetings
             detailed = await session.call_tool("get_meetings", {"meeting_ids": ids[:25]})
-            det_text = "\n".join(
-                getattr(c, "text", "") for c in detailed.content if getattr(c, "type", "") == "text"
-            )
-            try:
-                det_parsed = json.loads(det_text)
-                if isinstance(det_parsed, list):
-                    return det_parsed
-                if isinstance(det_parsed, dict):
-                    return det_parsed.get("meetings") or det_parsed.get("notes") or meetings
-            except json.JSONDecodeError as exc:
-                logger.debug("Failed decoding Granola get_meetings payload: %s", exc)
-                return meetings
-            return meetings
+            return _decode_granola_mcp_items(detailed, fallback=meetings, tool_name="get_meetings")
+
+
+def _ingest_one_granola_mcp_note(cfg: BrainConfig, note: Any) -> bool:
+    if not isinstance(note, dict):
+        return False
+    nid = str(note.get("id") or "")
+    title = str(note.get("title") or "Granola Meeting").strip()
+    created_at = str(note.get("date") or note.get("created_at") or note.get("meeting_at") or "")
+    attendees = [
+        str(a.get("name") or a.get("email")) if isinstance(a, dict) else str(a)
+        for a in (note.get("attendees") or [])
+        if a
+    ]
+    summary = str(
+        note.get("summary")
+        or note.get("notes_markdown")
+        or note.get("summary_markdown")
+        or note.get("private_notes")
+        or ""
+    )
+    return _render_granola_note(
+        cfg,
+        nid or slugify(title),
+        title,
+        created_at,
+        attendees,
+        summary,
+        remote_updated_at=str(note.get("updated_at") or ""),
+    )
 
 
 def ingest_granola_mcp(cfg: BrainConfig) -> dict[str, Any]:
@@ -144,36 +171,7 @@ def ingest_granola_mcp(cfg: BrainConfig) -> dict[str, Any]:
             if "OAuthFlowError" in repr(exc) or "redirect handler" in str(exc).lower():
                 raise RuntimeError("Granola sign-in expired — tap /connect granola to reconnect.") from exc
             raise
-        written = 0
-        for n in notes:
-            if not isinstance(n, dict):
-                continue
-            nid = str(n.get("id") or "")
-            title = str(n.get("title") or "Granola Meeting").strip()
-            created_at = str(n.get("date") or n.get("created_at") or n.get("meeting_at") or "")
-            attendees_raw = n.get("attendees") or []
-            attendees = [
-                str(a.get("name") or a.get("email")) if isinstance(a, dict) else str(a)
-                for a in attendees_raw
-                if a
-            ]
-            summary = str(
-                n.get("summary")
-                or n.get("notes_markdown")
-                or n.get("summary_markdown")
-                or n.get("private_notes")
-                or ""
-            )
-            if _render_granola_note(
-                cfg,
-                nid or slugify(title),
-                title,
-                created_at,
-                attendees,
-                summary,
-                remote_updated_at=str(n.get("updated_at") or ""),
-            ):
-                written += 1
+        written = sum(1 for note in notes if _ingest_one_granola_mcp_note(cfg, note))
         set_cursor(cfg, "native:granola_mcp", {"count": written})
         return {"status": "ok", "source": "granola_mcp_oauth", "written": written}
 

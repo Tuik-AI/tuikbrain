@@ -114,6 +114,35 @@ def _render_voice_markdown(
     return "\n".join(sections)
 
 
+def _clean_str_list(raw: Any) -> list[str]:
+    return [s for item in (raw or []) if (s := str(item).strip())]
+
+
+def _extract_voice_metadata(
+    schema: Any,
+    structured: dict[str, Any],
+    *,
+    title: str,
+    category: str,
+    now: datetime,
+) -> tuple[str, str, str, list[str], list[str], list[str]]:
+    chosen_cat = schema.resolve_type(category or str(structured.get("category") or "note")) or "note"
+    if chosen_cat == "media":
+        chosen_cat = "note"
+    final_title = (
+        title.strip()
+        or str(structured.get("title") or "").strip()
+        or f"Voice Memo — {now.strftime('%Y-%m-%d %H:%M')}"
+    )
+    summary = str(structured.get("summary") or "").strip()
+    takeaways = _clean_str_list(structured.get("takeaways"))
+    action_items = _clean_str_list(structured.get("action_items"))
+    tags = _clean_str_list(structured.get("tags"))
+    if all(t.lower() != "voice" for t in tags):
+        tags.append("voice")
+    return chosen_cat, final_title, summary, takeaways, action_items, tags
+
+
 def capture_voice_note(
     cfg: BrainConfig,
     *,
@@ -136,21 +165,9 @@ def capture_voice_note(
     structured = _structure_voice_transcript(ai, text, allowed_cats)
 
     now = datetime.now(UTC)
-    chosen_cat = schema.resolve_type(category or str(structured.get("category") or "note")) or "note"
-    if chosen_cat == "media":
-        chosen_cat = "note"
-
-    final_title = (
-        title.strip()
-        or str(structured.get("title") or "").strip()
-        or f"Voice Memo — {now.strftime('%Y-%m-%d %H:%M')}"
+    chosen_cat, final_title, summary, takeaways, action_items, tags = _extract_voice_metadata(
+        schema, structured, title=title, category=category, now=now
     )
-    summary = str(structured.get("summary") or "").strip()
-    takeaways = [str(t).strip() for t in (structured.get("takeaways") or []) if str(t).strip()]
-    action_items = [str(a).strip() for a in (structured.get("action_items") or []) if str(a).strip()]
-    tags = [str(tg).strip() for tg in (structured.get("tags") or []) if str(tg).strip()]
-    if "voice" not in [t.lower() for t in tags]:
-        tags.append("voice")
 
     content = _render_voice_markdown(
         final_title=final_title,

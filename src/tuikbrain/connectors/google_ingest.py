@@ -394,12 +394,74 @@ def fetch_google_events_window(
         return parse_google_calendar_events(r.json().get("items") or [])
 
 
+def _write_google_calendar_event(cfg: BrainConfig, ev: dict[str, Any]) -> bool:
+    if str(ev.get("status") or "").lower() == "cancelled":
+        return False
+    ev_id = str(ev.get("id") or "")
+    summary = str(ev.get("summary") or "Calendar Event").strip()
+    start_obj = ev.get("start") or {}
+    start = start_obj.get("dateTime") or start_obj.get("date") or ""
+    att_objs, self_emails = _extract_google_attendees(ev)
+    attendees = [a["name"] for a in att_objs if a.get("name")]
+    attendee_emails = [a["email"] for a in att_objs if a.get("email")]
+    desc = str(ev.get("description") or "").strip()
+    stem = slugify(f"{str(start)[:10]}-{summary[:48]}-{ev_id[:8]}")
+    ev_ext = f"{ev_id}|{start}" if start else ev_id
+    ev_fp = stable_content_fingerprint([summary, start, attendee_emails, desc, ev.get("updated") or ""])
+    if should_skip_ingested(
+        cfg,
+        source="googlecalendar",
+        external_id=ev_ext,
+        content_fingerprint=ev_fp,
+        expected_rel_path=f"meetings/{stem}.md",
+    ) or is_suppressed_item(
+        cfg.vault_path,
+        rel_slug=f"meetings/{stem}",
+        source="googlecalendar",
+        external_id=ev_id,
+        cfg=cfg,
+    ):
+        return False
+    fm = {
+        "type": "meeting",
+        "title": summary,
+        "source": "googlecalendar",
+        "date": start,
+        "attendees": attendees,
+        "attendee_emails": attendee_emails,
+        "external_id": ev_id,
+    }
+    body = (
+        f"# {summary}\n\n"
+        f"- **When:** {start}\n"
+        f"- **Attendees:** {', '.join(str(a) for a in attendees)}\n\n"
+        f"{desc}\n"
+    )
+    written_path = write_vault_note(cfg.vault_path, "meetings", stem, fm, body, cfg=cfg)
+    mark_ingested(
+        cfg,
+        source="googlecalendar",
+        external_id=ev_ext,
+        page_slug=f"meetings/{stem}",
+        content_fingerprint=ev_fp,
+    )
+    if written_path is None:
+        return False
+    ensure_attendee_person_stubs(
+        cfg.vault_path,
+        att_objs,
+        source="googlecalendar",
+        self_emails=self_emails,
+        cfg=cfg,
+    )
+    return True
+
+
 def _ingest_calendar(cfg: BrainConfig, headers: dict[str, str]) -> int:
     _, last_sync = get_cursor(cfg, "native:googlecalendar")
     now = datetime.now(UTC)
     since = (last_sync or (now - timedelta(days=14))).isoformat()
     until = (now + timedelta(days=14)).isoformat()
-    written = 0
     with httpx.Client(timeout=30.0, headers=headers) as client:
         r = client.get(
             "https://www.googleapis.com/calendar/v3/calendars/primary/events",
@@ -412,65 +474,7 @@ def _ingest_calendar(cfg: BrainConfig, headers: dict[str, str]) -> int:
             },
         )
         r.raise_for_status()
-        for ev in r.json().get("items") or []:
-            if str(ev.get("status") or "").lower() == "cancelled":
-                continue
-            ev_id = str(ev.get("id") or "")
-            summary = str(ev.get("summary") or "Calendar Event").strip()
-            start = (ev.get("start") or {}).get("dateTime") or (ev.get("start") or {}).get("date") or ""
-            att_objs, self_emails = _extract_google_attendees(ev)
-            attendees = [a["name"] for a in att_objs if a.get("name")]
-            attendee_emails = [a["email"] for a in att_objs if a.get("email")]
-            desc = str(ev.get("description") or "").strip()
-            stem = slugify(f"{str(start)[:10]}-{summary[:48]}-{ev_id[:8]}")
-            ev_ext = f"{ev_id}|{start}" if start else ev_id
-            ev_fp = stable_content_fingerprint([summary, start, attendee_emails, desc, ev.get("updated") or ""])
-            if should_skip_ingested(
-                cfg,
-                source="googlecalendar",
-                external_id=ev_ext,
-                content_fingerprint=ev_fp,
-                expected_rel_path=f"meetings/{stem}.md",
-            ) or is_suppressed_item(
-                cfg.vault_path,
-                rel_slug=f"meetings/{stem}",
-                source="googlecalendar",
-                external_id=ev_id,
-                cfg=cfg,
-            ):
-                continue
-            fm = {
-                "type": "meeting",
-                "title": summary,
-                "source": "googlecalendar",
-                "date": start,
-                "attendees": attendees,
-                "attendee_emails": attendee_emails,
-                "external_id": ev_id,
-            }
-            body = (
-                f"# {summary}\n\n"
-                f"- **When:** {start}\n"
-                f"- **Attendees:** {', '.join(str(a) for a in attendees)}\n\n"
-                f"{desc}\n"
-            )
-            written_path = write_vault_note(cfg.vault_path, "meetings", stem, fm, body, cfg=cfg)
-            mark_ingested(
-                cfg,
-                source="googlecalendar",
-                external_id=ev_ext,
-                page_slug=f"meetings/{stem}",
-                content_fingerprint=ev_fp,
-            )
-            if written_path is not None:
-                ensure_attendee_person_stubs(
-                    cfg.vault_path,
-                    att_objs,
-                    source="googlecalendar",
-                    self_emails=self_emails,
-                    cfg=cfg,
-                )
-                written += 1
+        written = sum(1 for ev in (r.json().get("items") or []) if _write_google_calendar_event(cfg, ev))
     set_cursor(cfg, "native:googlecalendar", {"since": since, "count": written})
     return written
 

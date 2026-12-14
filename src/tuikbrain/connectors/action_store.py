@@ -161,29 +161,6 @@ def list_pending_actions(*, app_dir: Path | None = None) -> list[dict[str, Any]]
         return [public_pending_view(it, now=now) for it in items]
 
 
-def consume_unattached_pending_actions(
-    *,
-    app_dir: Path | None = None,
-    max_age_s: float = 240.0,
-) -> list[dict[str, Any]]:
-    """Mark freshly staged pending actions as attached to an outgoing approval prompt."""
-    path = pending_actions_path(app_dir)
-    with _store_lock(path):
-        now = time.time()
-        items = _read_items(path)
-        fresh: list[dict[str, Any]] = []
-        changed = False
-        for item in items:
-            if item.get("attached") or (now - float(item.get("created_at") or 0.0)) > max_age_s:
-                continue
-            item["attached"] = True
-            fresh.append(dict(item))
-            changed = True
-        if changed:
-            _write_items(path, items)
-        return fresh[-3:]
-
-
 def pop_pending_action(token: str, *, app_dir: Path | None = None) -> dict[str, Any] | None:
     """Atomically remove and return one non-expired pending action by token (one-shot)."""
     tok = str(token or "").strip()

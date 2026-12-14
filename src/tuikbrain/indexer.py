@@ -258,18 +258,8 @@ _EMAIL_IN_STR_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
 _POSSESSIVE_RE = re.compile(r"['" "\u2019" r"]s\b")
 
 
-def _collect_owner_hints(fm: dict[str, Any], extra_hints: set[str] | None = None) -> set[str]:
+def _collect_frontmatter_owner_hints(fm: dict[str, Any]) -> set[str]:
     hints: set[str] = set()
-    for raw in extra_hints or set():
-        if raw and raw.strip():
-            hints.add(raw.strip().lower())
-    for env_key in ("TUIKBRAIN_OWNER_EMAIL", "TUIKBRAIN_OWNER_NAME", "OWNER_EMAIL", "USER_EMAIL"):
-        val = os.environ.get(env_key, "").strip()
-        if val:
-            for part in val.split(","):
-                p = part.strip().lower()
-                if p:
-                    hints.add(p)
     for fm_key in ("owner_email", "self_email", "account_email", "owner_name"):
         fm_val = fm.get(fm_key)
         if isinstance(fm_val, str) and fm_val.strip():
@@ -285,8 +275,12 @@ def _collect_owner_hints(fm: dict[str, Any], extra_hints: set[str] | None = None
         to_emails = [m.lower() for m in _EMAIL_IN_STR_RE.findall(fm["to"])]
         if len(to_emails) == 1:
             hints.add(to_emails[0])
-    # Expand email local parts? Only match full email or exact name to avoid false positives,
-    # while adding explicit parsed display names from any "Name <email>" hint.
+    return hints
+
+
+def _expand_parsed_owner_hints(hints: set[str]) -> set[str]:
+    # Only match full email or exact name to avoid false positives,
+    # adding explicit parsed display names from any "Name <email>" hint.
     expanded: set[str] = set(hints)
     for h in list(hints):
         disp, addr = parseaddr(h)
@@ -295,6 +289,16 @@ def _collect_owner_hints(fm: dict[str, Any], extra_hints: set[str] | None = None
         if addr.strip():
             expanded.add(addr.strip().lower())
     return expanded
+
+
+def _collect_owner_hints(fm: dict[str, Any], extra_hints: set[str] | None = None) -> set[str]:
+    hints: set[str] = {raw.strip().lower() for raw in (extra_hints or set()) if raw and raw.strip()}
+    for env_key in ("TUIKBRAIN_OWNER_EMAIL", "TUIKBRAIN_OWNER_NAME", "OWNER_EMAIL", "USER_EMAIL"):
+        val = os.environ.get(env_key, "").strip()
+        if val:
+            hints.update(p for part in val.split(",") if (p := part.strip().lower()))
+    hints.update(_collect_frontmatter_owner_hints(fm))
+    return _expand_parsed_owner_hints(hints)
 
 
 def _is_self_identity(val: str, self_hints: set[str]) -> bool:
@@ -837,6 +841,49 @@ def _index_markdown_page(
     stats.indexed_pages += 1
 
 
+def _is_unchanged_file_stat(
+    prev_row: dict[str, Any] | None,
+    *,
+    mtime_ns: int,
+    fsize: int,
+    force: bool,
+    needs_embedding_retry: bool,
+) -> bool:
+    return bool(
+        not force
+        and not needs_embedding_retry
+        and prev_row is not None
+        and prev_row["deleted_at"] is None
+        and prev_row.get("file_mtime_ns") == mtime_ns
+        and prev_row.get("file_size") == fsize
+    )
+
+
+def _describe_and_embed_image(
+    cfg: BrainConfig,
+    ai: OpenRouterClient | None,
+    img_path: Path,
+    rel: str,
+    stats: SyncStats,
+) -> tuple[str, list[float] | None]:
+    caption = f"Image asset: {img_path.name} ({rel})"
+    if ai and cfg.vision_auto_caption:
+        try:
+            desc = ai.describe_image(img_path)
+            if desc and desc.strip():
+                caption = f"{img_path.name}: {desc.strip()}"
+        except Exception as exc:
+            stats.errors.append(f"caption image {rel}: {exc}")
+
+    img_vec = None
+    if ai:
+        try:
+            img_vec = ai.embed_image(img_path, caption=caption)
+        except Exception as exc:
+            stats.errors.append(f"embed standalone image {rel}: {exc}")
+    return caption, img_vec
+
+
 def _index_standalone_image(
     conn: Any,
     cfg: BrainConfig,
@@ -852,13 +899,12 @@ def _index_standalone_image(
     stats: SyncStats,
 ) -> None:
     needs_embedding_retry = ai is not None and bool(prev_row and prev_row.get("has_null_embedding"))
-    if (
-        not force
-        and not needs_embedding_retry
-        and prev_row
-        and prev_row["deleted_at"] is None
-        and prev_row.get("file_mtime_ns") == mtime_ns
-        and prev_row.get("file_size") == fsize
+    if _is_unchanged_file_stat(
+        prev_row,
+        mtime_ns=mtime_ns,
+        fsize=fsize,
+        force=force,
+        needs_embedding_retry=needs_embedding_retry,
     ):
         stats.skipped_unchanged += 1
         return
@@ -880,23 +926,9 @@ def _index_standalone_image(
         stats.skipped_unchanged += 1
         return
 
-    caption = f"Image asset: {img_path.name} ({rel})"
-    if ai and cfg.vision_auto_caption:
-        try:
-            desc = ai.describe_image(img_path)
-            if desc and desc.strip():
-                caption = f"{img_path.name}: {desc.strip()}"
-        except Exception as exc:
-            stats.errors.append(f"caption image {rel}: {exc}")
-
+    caption, img_vec = _describe_and_embed_image(cfg, ai, img_path, rel, stats)
     mime = mimetypes.guess_type(str(img_path))[0] or "image/png"
     title = img_path.stem.replace("-", " ").replace("_", " ").strip().title()
-    img_vec = None
-    if ai:
-        try:
-            img_vec = ai.embed_image(img_path, caption=caption)
-        except Exception as exc:
-            stats.errors.append(f"embed standalone image {rel}: {exc}")
 
     with conn.cursor() as cur:
         cur.execute(
@@ -1100,6 +1132,79 @@ def sync_single_file(
     return stats
 
 
+def _scan_vault_files(vault: Path) -> tuple[list[Path], list[Path]]:
+    md_files: list[Path] = []
+    image_files: list[Path] = []
+    for p in sorted(vault.rglob("*")):
+        if not p.is_file():
+            continue
+        if any(part.startswith(".") for part in p.relative_to(vault).parts):
+            continue
+        ext = p.suffix.lower()
+        if ext == ".md":
+            md_files.append(p)
+        elif ext in IMAGE_EXTENSIONS:
+            image_files.append(p)
+    return md_files, image_files
+
+
+def _prepare_dirty_markdown_files(
+    vault: Path,
+    schema: SchemaPack,
+    md_files: list[Path],
+    existing_by_slug: dict[str, dict[str, Any]],
+    title_to_slug: dict[str, str],
+    active_slugs: set[str],
+    *,
+    ai: OpenRouterClient | None,
+    force: bool,
+    stats: SyncStats,
+) -> list[tuple[Path, str, str, str, dict[str, Any], str, str, int, int, str]]:
+    dirty_mds: list[tuple[Path, str, str, str, dict[str, Any], str, str, int, int, str]] = []
+    for path in md_files:
+        rel = path.relative_to(vault).as_posix()
+        slug = rel[:-3]
+        active_slugs.add(slug)
+        mtime_ns, fsize = _file_stat(path)
+        prev = existing_by_slug.get(slug)
+        needs_embedding_retry = ai is not None and bool(prev and prev.get("has_null_embedding"))
+        if _is_unchanged_file_stat(
+            prev,
+            mtime_ns=mtime_ns,
+            fsize=fsize,
+            force=force,
+            needs_embedding_retry=needs_embedding_retry,
+        ):
+            stats.skipped_unchanged += 1
+            continue
+
+        raw = path.read_text(encoding="utf-8", errors="replace")
+        fm, body = parse_markdown(raw)
+        raw_type = fm.get("type")
+        page_type = (schema.resolve_type(str(raw_type)) if raw_type else None) or schema.infer_type_from_path(rel)
+        title = extract_title(fm, body, path.stem)
+        title_to_slug[title.lower()] = slug
+        title_to_slug[path.stem.lower()] = slug
+        dirty_mds.append((path, rel, slug, title, fm, body, raw, mtime_ns, fsize, page_type))
+    return dirty_mds
+
+
+def _soft_delete_missing_pages(
+    conn: Any,
+    existing_rows: list[dict[str, Any]],
+    active_slugs: set[str],
+    stats: SyncStats,
+) -> None:
+    for row in existing_rows:
+        if row["deleted_at"] is None and row["slug"] not in active_slugs:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE pages SET deleted_at = NOW() WHERE id = %s", (row["id"],)
+                )
+            conn.commit()
+            stats.deleted_pages += 1
+
+
 def sync_vault(
     cfg: BrainConfig,
     *,
@@ -1113,23 +1218,9 @@ def sync_vault(
     schema = load_schema(cfg.schema_path)
     ai = OpenRouterClient(cfg) if embed and cfg.openrouter_api_key else None
 
-    md_files: list[Path] = []
-    image_files: list[Path] = []
-
-    for p in sorted(vault.rglob("*")):
-        if not p.is_file():
-            continue
-        if any(part.startswith(".") for part in p.relative_to(vault).parts):
-            continue
-        ext = p.suffix.lower()
-        if ext == ".md":
-            md_files.append(p)
-        elif ext in IMAGE_EXTENSIONS:
-            image_files.append(p)
-
+    md_files, image_files = _scan_vault_files(vault)
     stats.scanned_md = len(md_files)
     stats.scanned_images = len(image_files)
-
     active_slugs: set[str] = set()
 
     with get_conn(cfg) as conn:
@@ -1148,35 +1239,17 @@ def sync_vault(
                 title_to_slug[row["title"].lower()] = row["slug"]
                 title_to_slug[row["slug"].split("/")[-1].lower()] = row["slug"]
 
-        dirty_mds: list[tuple[Path, str, str, str, dict[str, Any], str, str, int, int, str]] = []
-        for path in md_files:
-            rel = path.relative_to(vault).as_posix()
-            slug = rel[:-3]
-            active_slugs.add(slug)
-            mtime_ns, fsize = _file_stat(path)
-            prev = existing_by_slug.get(slug)
-            needs_embedding_retry = ai is not None and bool(prev and prev.get("has_null_embedding"))
-            if (
-                not force
-                and not needs_embedding_retry
-                and prev is not None
-                and prev["deleted_at"] is None
-                and prev.get("file_mtime_ns") == mtime_ns
-                and prev.get("file_size") == fsize
-            ):
-                stats.skipped_unchanged += 1
-                continue
-
-            raw = path.read_text(encoding="utf-8", errors="replace")
-            fm, body = parse_markdown(raw)
-            raw_type = fm.get("type")
-            page_type = schema.resolve_type(str(raw_type)) if raw_type else None
-            if not page_type:
-                page_type = schema.infer_type_from_path(rel)
-            title = extract_title(fm, body, path.stem)
-            title_to_slug[title.lower()] = slug
-            title_to_slug[path.stem.lower()] = slug
-            dirty_mds.append((path, rel, slug, title, fm, body, raw, mtime_ns, fsize, page_type))
+        dirty_mds = _prepare_dirty_markdown_files(
+            vault,
+            schema,
+            md_files,
+            existing_by_slug,
+            title_to_slug,
+            active_slugs,
+            ai=ai,
+            force=force,
+            stats=stats,
+        )
 
         for path, rel, slug, title, fm, body, raw, mtime_ns, fsize, page_type in dirty_mds:
             _index_markdown_page(
@@ -1219,13 +1292,6 @@ def sync_vault(
                 stats=stats,
             )
 
-        for row in existing_rows:
-            if row["deleted_at"] is None and row["slug"] not in active_slugs:
-                with conn.cursor() as cur:
-                    cur.execute(
-                        "UPDATE pages SET deleted_at = NOW() WHERE id = %s", (row["id"],)
-                    )
-                conn.commit()
-                stats.deleted_pages += 1
+        _soft_delete_missing_pages(conn, existing_rows, active_slugs, stats)
 
     return stats

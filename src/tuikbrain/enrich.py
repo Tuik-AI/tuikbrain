@@ -157,15 +157,7 @@ def _norm_stem(text: str) -> str:
     return " ".join(re.sub(r"[^a-z0-9]+", " ", s).split())
 
 
-def _has_disambiguating_anchor(
-    page_type: str,
-    title: str,
-    identities: dict[str, Any],
-    fm: dict[str, Any],
-    edges: list[dict[str, Any]],
-    mentions: list[dict[str, Any]],
-) -> tuple[bool, str]:
-    """Ensure external lookup has enough context to avoid matching the wrong person/company."""
+def _direct_identity_anchor(identities: dict[str, Any]) -> tuple[bool, str] | None:
     if identities.get("linkedin_url") or identities.get("linkedin_handle"):
         return True, "linkedin"
     if identities.get("x_handle") or identities.get("username"):
@@ -174,25 +166,41 @@ def _has_disambiguating_anchor(
         return True, "domain"
     if identities.get("phone") and len(re.sub(r"\D+", "", str(identities["phone"]))) >= 7:
         return True, "phone"
+    return None
 
+
+def _person_disambiguating_anchor(
+    title: str,
+    identities: dict[str, Any],
+    fm: dict[str, Any],
+    edges: list[dict[str, Any]],
+    mentions: list[dict[str, Any]],
+) -> tuple[bool, str]:
     email = str(identities.get("email") or "").strip().lower()
-    if page_type == "person":
-        if email and "@" in email:
-            edom = email.split("@", 1)[1]
-            if edom and edom not in _FREE_EMAIL_DOMAINS:
-                return True, "corporate_email"
-        if identities.get("company"):
-            return True, "name_and_company"
-        if any(e.get("relation") == "works_at" for e in edges):
-            return True, "name_and_company_edge"
-        if email and (identities.get("role") or fm.get("role") or mentions):
-            return True, "email_with_context"
-        return (
-            False,
-            f"Skipped external lookup for '{title}' to avoid matching the wrong person — "
-            "add a company name, work email, or LinkedIn/X link to enrich.",
-        )
+    if email and "@" in email:
+        edom = email.split("@", 1)[1]
+        if edom and edom not in _FREE_EMAIL_DOMAINS:
+            return True, "corporate_email"
+    if identities.get("company"):
+        return True, "name_and_company"
+    if any(e.get("relation") == "works_at" for e in edges):
+        return True, "name_and_company_edge"
+    if email and (identities.get("role") or fm.get("role") or mentions):
+        return True, "email_with_context"
+    return (
+        False,
+        f"Skipped external lookup for '{title}' to avoid matching the wrong person — "
+        "add a company name, work email, or LinkedIn/X link to enrich.",
+    )
 
+
+def _company_disambiguating_anchor(
+    title: str,
+    identities: dict[str, Any],
+    fm: dict[str, Any],
+    edges: list[dict[str, Any]],
+    mentions: list[dict[str, Any]],
+) -> tuple[bool, str]:
     if identities.get("company") or fm.get("location") or fm.get("industry") or edges or mentions:
         return True, "company_with_context"
     words = [w for w in re.split(r"\s+", title.strip()) if len(w) >= 2]
@@ -203,6 +211,23 @@ def _has_disambiguating_anchor(
         f"Skipped external lookup for '{title}' to avoid matching the wrong company — "
         "add a website domain or LinkedIn URL to enrich.",
     )
+
+
+def _has_disambiguating_anchor(
+    page_type: str,
+    title: str,
+    identities: dict[str, Any],
+    fm: dict[str, Any],
+    edges: list[dict[str, Any]],
+    mentions: list[dict[str, Any]],
+) -> tuple[bool, str]:
+    """Ensure external lookup has enough context to avoid matching the wrong person/company."""
+    direct = _direct_identity_anchor(identities)
+    if direct is not None:
+        return direct
+    if page_type == "person":
+        return _person_disambiguating_anchor(title, identities, fm, edges, mentions)
+    return _company_disambiguating_anchor(title, identities, fm, edges, mentions)
 
 
 def _flatten_strings(obj: Any) -> str:
@@ -536,38 +561,31 @@ def _should_run_treg_spec(
     return not req_any or any(k in identities for k in req_any)
 
 
+_TREG_ENDPOINT_FIELDS: dict[str, tuple[str, ...]] = {
+    "treg.people.enrich": ("email", "linkedin_url", "linkedin_handle", "domain", "company", "full_name"),
+    "treg.companies.enrich": ("domain", "website", "linkedin_url", "name"),
+    "treg.people.search": ("full_name", "company_domain", "title"),
+    "treg.people.phone.find": ("linkedin_url", "linkedin_handle", "email", "domain", "full_name"),
+    "treg.people.email.find": ("linkedin_url", "linkedin_handle", "email", "domain", "full_name"),
+    "treg.people.email.find.personal": ("linkedin_url", "linkedin_handle", "email"),
+}
+
+
 def _build_treg_request_body(spec: dict[str, Any], identities: dict[str, Any]) -> dict[str, Any]:
     endpoint = str(spec.get("endpoint") or "")
-    req_any = spec.get("requires_any") or []
-    req_body: dict[str, Any] = {}
-    for k in req_any:
+    req_body: dict[str, Any] = {
+        k: identities[k] for k in (spec.get("requires_any") or []) if k in identities
+    }
+    for k in _TREG_ENDPOINT_FIELDS.get(endpoint, ()):
         if k in identities:
             req_body[k] = identities[k]
 
-    if endpoint == "treg.people.enrich":
-        for k in ("email", "linkedin_url", "linkedin_handle", "domain", "company", "full_name"):
-            if k in identities:
-                req_body[k] = identities[k]
-    elif endpoint == "treg.companies.enrich":
-        for k in ("domain", "website", "linkedin_url", "name"):
-            if k in identities:
-                req_body[k] = identities[k]
-    elif endpoint == "treg.people.search":
-        for k in ("full_name", "company_domain", "title"):
-            if k in identities:
-                req_body[k] = identities[k]
+    if endpoint == "treg.people.search":
         if not req_body.get("company_domain") and identities.get("company") and identities.get("full_name"):
             req_body["q"] = f"{identities['full_name']} {identities['company']}"
     elif endpoint in ("treg.people.phone.find", "treg.people.email.find"):
-        for k in ("linkedin_url", "linkedin_handle", "email", "domain", "full_name"):
-            if k in identities:
-                req_body[k] = identities[k]
         if not req_body.get("domain") and identities.get("company_domain"):
             req_body["domain"] = identities["company_domain"]
-    elif endpoint == "treg.people.email.find.personal":
-        for k in ("linkedin_url", "linkedin_handle", "email"):
-            if k in identities:
-                req_body[k] = identities[k]
     elif endpoint == "treg.people.identity.resolve" and identities.get("email"):
         req_body = {"email": identities["email"]}
 
@@ -1128,6 +1146,90 @@ def enrich_entity(
     }
 
 
+def _classify_enrichment_readiness(
+    ptype: str,
+    identities: dict[str, Any],
+    *,
+    anchor_ok: bool,
+    anchor_kind: str,
+) -> tuple[str, str]:
+    if ptype == "person":
+        if identities.get("linkedin_url") or identities.get("x_handle"):
+            return (
+                "ready_social_posts",
+                "Has LinkedIn/X handle — ready to pull recent posts, bio, and full background right now.",
+            )
+        if anchor_ok:
+            via = "work email" if anchor_kind == "corporate_email" else "name + company"
+            return (
+                "ready_waterfall",
+                f"Can use {via} to find their LinkedIn/X profile first, then pull recent posts and background.",
+            )
+        return (
+            "needs_hint",
+            "Missing a company, work email, or LinkedIn link — "
+            "share one hint first so I don't match the wrong person.",
+        )
+
+    if identities.get("linkedin_url") or identities.get("domain") or identities.get("website"):
+        return (
+            "ready_waterfall",
+            "Has website/LinkedIn — ready to pull company profile, positioning, and recent news.",
+        )
+    if anchor_ok:
+        return (
+            "ready_waterfall",
+            "Can look up official website and LinkedIn company page from name + context.",
+        )
+    return "needs_hint", "Add their website domain or LinkedIn URL so I match the exact company."
+
+
+def _build_enrichment_candidate(
+    row: dict[str, Any],
+    works_at_map: dict[str, str],
+) -> dict[str, Any] | None:
+    slug = str(row["slug"])
+    title = str(row["title"])
+    ptype = str(row["page_type"])
+    fm = dict(row.get("frontmatter") or {})
+    if ptype == "person" and not fm.get("company") and slug in works_at_map:
+        fm["company"] = works_at_map[slug]
+
+    identities = _clean_identity_fields(fm, title, ptype)
+    content_len = len(str(row.get("content") or "").strip())
+    never_enriched = row.get("last_enriched_at") is None
+    expected_fields = (
+        ("company", "role", "linkedin_url", "x_handle", "email")
+        if ptype == "person"
+        else ("domain", "linkedin_url", "website")
+    )
+    missing = [fld for fld in expected_fields if not identities.get(fld)]
+
+    # Skip contacts that are already recently enriched AND have rich profiles + social links
+    if not never_enriched and not missing and content_len >= 400:
+        return None
+
+    anchor_ok, anchor_kind = _has_disambiguating_anchor(ptype, title, identities, fm, [], [])
+    known_info = {
+        k: identities[k]
+        for k in ("email", "company", "role", "domain", "website", "linkedin_url", "x_handle")
+        if identities.get(k)
+    }
+    readiness, strategy = _classify_enrichment_readiness(
+        ptype, identities, anchor_ok=anchor_ok, anchor_kind=anchor_kind
+    )
+    return {
+        "slug": slug,
+        "title": title,
+        "category": ptype,
+        "never_enriched": never_enriched,
+        "known_info": known_info,
+        "missing_fields": missing,
+        "readiness": readiness,
+        "recommended_strategy": strategy,
+    }
+
+
 def suggest_enrichment_candidates(
     cfg: BrainConfig,
     *,
@@ -1157,87 +1259,17 @@ def suggest_enrichment_candidates(
             "SELECT source_slug, target_slug, relation FROM edges WHERE relation = 'works_at'"
         ).fetchall()
 
-    works_at_map: dict[str, str] = {}
-    for er in edge_rows:
-        works_at_map[str(er["source_slug"])] = str(er["target_slug"]).split("/")[-1].replace("-", " ").title()
+    works_at_map = {
+        str(er["source_slug"]): str(er["target_slug"]).split("/")[-1].replace("-", " ").title()
+        for er in edge_rows
+    }
 
     candidates: list[dict[str, Any]] = []
-    for r in rows:
-        slug = str(r["slug"])
-        title = str(r["title"])
-        ptype = str(r["page_type"])
-        fm = dict(r.get("frontmatter") or {})
-        if ptype == "person" and not fm.get("company") and slug in works_at_map:
-            fm["company"] = works_at_map[slug]
-
-        identities = _clean_identity_fields(fm, title, ptype)
-        content_len = len(str(r.get("content") or "").strip())
-        never_enriched = r.get("last_enriched_at") is None
-
-        missing: list[str] = []
-        if ptype == "person":
-            for fld in ("company", "role", "linkedin_url", "x_handle", "email"):
-                if not identities.get(fld):
-                    missing.append(fld)
-        else:
-            for fld in ("domain", "linkedin_url", "website"):
-                if not identities.get(fld):
-                    missing.append(fld)
-
-        # Skip contacts that are already recently enriched AND have rich profiles + social links
-        if not never_enriched and not missing and content_len >= 400:
+    for row in rows:
+        candidate = _build_enrichment_candidate(row, works_at_map)
+        if candidate is None:
             continue
-
-        anchor_ok, anchor_kind = _has_disambiguating_anchor(ptype, title, identities, fm, [], [])
-        known_info = {
-            k: identities[k]
-            for k in ("email", "company", "role", "domain", "website", "linkedin_url", "x_handle")
-            if identities.get(k)
-        }
-
-        if ptype == "person":
-            if identities.get("linkedin_url") or identities.get("x_handle"):
-                readiness = "ready_social_posts"
-                strategy = (
-                    "Has LinkedIn/X handle — ready to pull recent posts, bio, and full background right now."
-                )
-            elif anchor_ok:
-                readiness = "ready_waterfall"
-                via = "work email" if anchor_kind == "corporate_email" else "name + company"
-                strategy = (
-                    f"Can use {via} to find their LinkedIn/X profile first, then pull recent posts and background."
-                )
-            else:
-                readiness = "needs_hint"
-                strategy = (
-                    "Missing a company, work email, or LinkedIn link — "
-                    "share one hint first so I don't match the wrong person."
-                )
-        else:
-            if identities.get("linkedin_url") or identities.get("domain") or identities.get("website"):
-                readiness = "ready_waterfall"
-                strategy = (
-                    "Has website/LinkedIn — ready to pull company profile, positioning, and recent news."
-                )
-            elif anchor_ok:
-                readiness = "ready_waterfall"
-                strategy = "Can look up official website and LinkedIn company page from name + context."
-            else:
-                readiness = "needs_hint"
-                strategy = "Add their website domain or LinkedIn URL so I match the exact company."
-
-        candidates.append(
-            {
-                "slug": slug,
-                "title": title,
-                "category": ptype,
-                "never_enriched": never_enriched,
-                "known_info": known_info,
-                "missing_fields": missing,
-                "readiness": readiness,
-                "recommended_strategy": strategy,
-            }
-        )
+        candidates.append(candidate)
         if len(candidates) >= eff_limit:
             break
 

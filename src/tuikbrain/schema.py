@@ -112,8 +112,7 @@ class SchemaPack:
         return errors
 
 
-def load_schema(path: Path) -> SchemaPack:
-    raw: dict[str, Any] = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+def _parse_schema_raw(raw: dict[str, Any]) -> SchemaPack:
     types: dict[str, TypeDef] = {}
     for name, spec in (raw.get("types") or {}).items():
         spec = spec or {}
@@ -140,6 +139,28 @@ def load_schema(path: Path) -> SchemaPack:
     )
 
 
+def load_schema(path: Path) -> SchemaPack:
+    raw: dict[str, Any] = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return _parse_schema_raw(raw)
+
+
+def _merge_schema_frontmatter_links(
+    raw: dict[str, Any],
+    existing: dict[str, Any],
+    frontmatter_links: dict[str, str] | None,
+) -> dict[str, str]:
+    merged_links = dict(existing.get("frontmatter_links") or {})
+    if not frontmatter_links:
+        return merged_links
+    relations = raw.setdefault("relations", {})
+    for fm_k, rel_name in frontmatter_links.items():
+        clean_rel = _clean_key(rel_name)
+        if clean_rel:
+            merged_links[_clean_key(fm_k)] = clean_rel
+            relations.setdefault(clean_rel, {"inverse": f"{clean_rel}_inverse"})
+    return merged_links
+
+
 def add_type_to_schema(
     path: Path,
     name: str,
@@ -160,14 +181,7 @@ def add_type_to_schema(
     folder_val = _validate_folder_rel(folder or existing.get("folder") or default_plural)
 
     merged_aliases = list(dict.fromkeys([*(existing.get("aliases") or []), *(aliases or [])]))
-    merged_links = dict(existing.get("frontmatter_links") or {})
-    if frontmatter_links:
-        relations = raw.setdefault("relations", {})
-        for fm_k, rel_name in frontmatter_links.items():
-            clean_rel = _clean_key(rel_name)
-            if clean_rel:
-                merged_links[_clean_key(fm_k)] = clean_rel
-                relations.setdefault(clean_rel, {"inverse": f"{clean_rel}_inverse"})
+    merged_links = _merge_schema_frontmatter_links(raw, existing, frontmatter_links)
 
     types[key] = {
         "folder": folder_val,
@@ -181,29 +195,7 @@ def add_type_to_schema(
 
     candidate_yaml = yaml.safe_dump(raw, sort_keys=False, allow_unicode=True)
     # Validate parsed candidate before overwriting schema.yaml on disk.
-    cand_types: dict[str, TypeDef] = {}
-    for tname, spec in (raw.get("types") or {}).items():
-        spec = spec or {}
-        cand_types[str(tname).lower()] = TypeDef(
-            name=str(tname).lower(),
-            folder=str(spec.get("folder", f"{tname}s/")),
-            aliases=[str(a) for a in (spec.get("aliases") or [])],
-            enrichable=bool(spec.get("enrichable", False)),
-            search_boost=float(spec.get("search_boost", 1.0)),
-            description=str(spec.get("description", "")),
-            frontmatter_links={
-                str(k): str(v) for k, v in (spec.get("frontmatter_links") or {}).items()
-            },
-        )
-    cand_relations = {str(k): dict(v or {}) for k, v in (raw.get("relations") or {}).items()}
-    candidate_pack = SchemaPack(
-        name=str(raw.get("name", "custom")),
-        version=str(raw.get("version", "1.0")),
-        description=str(raw.get("description", "")),
-        types=cand_types,
-        relations=cand_relations,
-    )
-    errs = candidate_pack.validate()
+    errs = _parse_schema_raw(raw).validate()
     if errs:
         raise ValueError(f"Invalid schema update: {'; '.join(errs)}")
     path.write_text(candidate_yaml, encoding="utf-8")

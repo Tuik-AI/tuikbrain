@@ -291,6 +291,26 @@ def _markdown_to_notion_blocks(markdown_text: str) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 
 
+def _pick_slack_channel(
+    channels: list[Any],
+    needle: str,
+    original: str,
+) -> tuple[str | None, str, dict[str, Any] | None]:
+    valid = [c for c in channels if isinstance(c, dict)]
+    exact = [c for c in valid if str(c.get("name") or "").lower() == needle]
+    if len(exact) == 1:
+        return str(exact[0].get("id") or ""), f"#{exact[0].get('name') or needle}", None
+    partial = [c for c in valid if needle in str(c.get("name") or "").lower()]
+    if len(partial) == 1:
+        return str(partial[0].get("id") or ""), f"#{partial[0].get('name') or needle}", None
+    sample = [f"#{c.get('name')} ({c.get('id')})" for c in (partial or valid)[:12] if c.get("name")]
+    return None, "", {
+        "status": "target_selection_required",
+        "error": f"Could not uniquely match Slack channel '{original}'.",
+        "channels": sample,
+    }
+
+
 def _resolve_slack_channel(
     client: httpx.Client,
     *,
@@ -312,28 +332,7 @@ def _resolve_slack_channel(
         account_id=account_id,
     )
     channels = data.get("channels") if isinstance(data, dict) else []
-    if not isinstance(channels, list):
-        channels = []
-    exact = [c for c in channels if isinstance(c, dict) and str(c.get("name") or "").lower() == needle]
-    if len(exact) == 1:
-        cid = str(exact[0].get("id") or "")
-        cname = str(exact[0].get("name") or needle)
-        return cid, f"#{cname}", None
-    partial = [c for c in channels if isinstance(c, dict) and needle in str(c.get("name") or "").lower()]
-    if len(partial) == 1:
-        cid = str(partial[0].get("id") or "")
-        cname = str(partial[0].get("name") or needle)
-        return cid, f"#{cname}", None
-    sample = [
-        f"#{c.get('name')} ({c.get('id')})"
-        for c in (partial or channels)[:12]
-        if isinstance(c, dict) and c.get("name")
-    ]
-    return None, "", {
-        "status": "target_selection_required",
-        "error": f"Could not uniquely match Slack channel '{channel}'.",
-        "channels": sample,
-    }
+    return _pick_slack_channel(channels if isinstance(channels, list) else [], needle, channel)
 
 
 def _resolve_hubspot_object(
@@ -391,6 +390,44 @@ def _resolve_hubspot_object(
     }
 
 
+def _fetch_clickup_space_lists(
+    client: httpx.Client,
+    *,
+    api_key: str,
+    account_id: str,
+    space: dict[str, Any],
+) -> list[dict[str, str]]:
+    sid = str(space.get("id") or "")
+    sname = str(space.get("name") or "")
+    if not sid:
+        return []
+    found: list[dict[str, str]] = []
+    fl_resp = _proxy_request(
+        client,
+        api_key=api_key,
+        toolkit_slug="clickup",
+        endpoint=f"/space/{sid}/list",
+        method="GET",
+        connected_account_id=account_id,
+        query_params={"archived": "false"},
+    )
+    for lst in (fl_resp.get("lists") if isinstance(fl_resp, dict) else None) or []:
+        found.append({"id": str(lst.get("id") or ""), "name": str(lst.get("name") or ""), "space": sname})
+    folders_resp = _proxy_request(
+        client,
+        api_key=api_key,
+        toolkit_slug="clickup",
+        endpoint=f"/space/{sid}/folder",
+        method="GET",
+        connected_account_id=account_id,
+        query_params={"archived": "false"},
+    )
+    for folder in (folders_resp.get("folders") if isinstance(folders_resp, dict) else None) or []:
+        for lst in folder.get("lists") or []:
+            found.append({"id": str(lst.get("id") or ""), "name": str(lst.get("name") or ""), "space": sname})
+    return found
+
+
 def _fetch_clickup_lists(
     client: httpx.Client,
     *,
@@ -420,34 +457,8 @@ def _fetch_clickup_lists(
             connected_account_id=account_id,
             query_params={"archived": "false"},
         )
-        for sp in (spaces_resp.get("spaces") if isinstance(spaces_resp, dict) else []) or []:
-            sid = str(sp.get("id") or "")
-            sname = str(sp.get("name") or "")
-            if not sid:
-                continue
-            fl_resp = _proxy_request(
-                client,
-                api_key=api_key,
-                toolkit_slug="clickup",
-                endpoint=f"/space/{sid}/list",
-                method="GET",
-                connected_account_id=account_id,
-                query_params={"archived": "false"},
-            )
-            for lst in (fl_resp.get("lists") if isinstance(fl_resp, dict) else []) or []:
-                found.append({"id": str(lst.get("id") or ""), "name": str(lst.get("name") or ""), "space": sname})
-            folders_resp = _proxy_request(
-                client,
-                api_key=api_key,
-                toolkit_slug="clickup",
-                endpoint=f"/space/{sid}/folder",
-                method="GET",
-                connected_account_id=account_id,
-                query_params={"archived": "false"},
-            )
-            for folder in (folders_resp.get("folders") if isinstance(folders_resp, dict) else []) or []:
-                for lst in folder.get("lists") or []:
-                    found.append({"id": str(lst.get("id") or ""), "name": str(lst.get("name") or ""), "space": sname})
+        for sp in (spaces_resp.get("spaces") if isinstance(spaces_resp, dict) else None) or []:
+            found.extend(_fetch_clickup_space_lists(client, api_key=api_key, account_id=account_id, space=sp))
     return [item for item in found if item.get("id")]
 
 
@@ -486,6 +497,38 @@ def _resolve_clickup_list(
     }
 
 
+def _search_clickup_tasks(
+    client: httpx.Client,
+    *,
+    api_key: str,
+    account_id: str,
+    needle: str,
+) -> list[dict[str, str]]:
+    teams_resp = _proxy_request(
+        client, api_key=api_key, toolkit_slug="clickup", endpoint="/team", method="GET", connected_account_id=account_id
+    )
+    matches: list[dict[str, str]] = []
+    for team in (teams_resp.get("teams") if isinstance(teams_resp, dict) else None) or []:
+        tid = str(team.get("id") or "")
+        if not tid:
+            continue
+        tresp = _proxy_request(
+            client,
+            api_key=api_key,
+            toolkit_slug="clickup",
+            endpoint=f"/team/{tid}/task",
+            method="GET",
+            connected_account_id=account_id,
+            query_params={"include_closed": "false"},
+        )
+        for task in (tresp.get("tasks") if isinstance(tresp, dict) else None) or []:
+            tname = str(task.get("name") or "")
+            if needle in tname.lower():
+                tstatus = str((task.get("status") or {}).get("status") or "")
+                matches.append({"id": str(task.get("id") or ""), "name": tname, "status": tstatus})
+    return matches
+
+
 def _resolve_clickup_task(
     client: httpx.Client,
     *,
@@ -499,28 +542,7 @@ def _resolve_clickup_task(
     needle = task_name.strip().lower()
     if not needle:
         return None, "", {"status": "error", "error": "Provide task_id or task_name."}
-    teams_resp = _proxy_request(
-        client, api_key=api_key, toolkit_slug="clickup", endpoint="/team", method="GET", connected_account_id=account_id
-    )
-    matches: list[dict[str, str]] = []
-    for team in (teams_resp.get("teams") if isinstance(teams_resp, dict) else []) or []:
-        tid = str(team.get("id") or "")
-        if not tid:
-            continue
-        tresp = _proxy_request(
-            client,
-            api_key=api_key,
-            toolkit_slug="clickup",
-            endpoint=f"/team/{tid}/task",
-            method="GET",
-            connected_account_id=account_id,
-            query_params={"include_closed": "false"},
-        )
-        for task in (tresp.get("tasks") if isinstance(tresp, dict) else []) or []:
-            tname = str(task.get("name") or "")
-            if needle in tname.lower():
-                tstatus = str((task.get("status") or {}).get("status") or "")
-                matches.append({"id": str(task.get("id") or ""), "name": tname, "status": tstatus})
+    matches = _search_clickup_tasks(client, api_key=api_key, account_id=account_id, needle=needle)
     exact = [m for m in matches if m["name"].lower() == needle]
     if len(exact) == 1:
         return exact[0]["id"], exact[0]["name"], None
@@ -544,6 +566,22 @@ def _notion_title_from_item(item: dict[str, Any]) -> str:
             if joined:
                 return joined
     return str(item.get("title") or item.get("id") or "Untitled")
+
+
+def _pick_notion_page_match(
+    results: list[Any],
+    query: str,
+) -> tuple[str | None, str, dict[str, Any] | None]:
+    exact = [r for r in results if isinstance(r, dict) and _notion_title_from_item(r).lower() == query.lower()]
+    chosen = exact[0] if len(exact) == 1 else (results[0] if len(results) == 1 else None)
+    if isinstance(chosen, dict):
+        raw_id = str(chosen.get("id") or "")
+        return _normalize_notion_uuid(raw_id) or raw_id, _notion_title_from_item(chosen), None
+    return None, "", {
+        "status": "target_selection_required",
+        "error": f"Multiple Notion pages matched '{query}'. Specify page_id.",
+        "matches": [{"id": str(r.get("id") or ""), "title": _notion_title_from_item(r)} for r in results[:8]],
+    }
 
 
 def _resolve_notion_page(
@@ -572,17 +610,21 @@ def _resolve_notion_page(
     results = data.get("results") if isinstance(data, dict) else []
     if not isinstance(results, list) or not results:
         return None, "", {"status": "not_found", "error": f"No Notion page matched '{query}'."}
-    exact = [r for r in results if isinstance(r, dict) and _notion_title_from_item(r).lower() == query.lower()]
-    if len(exact) == 1:
-        pid = _normalize_notion_uuid(str(exact[0].get("id") or "")) or str(exact[0].get("id") or "")
-        return pid, _notion_title_from_item(exact[0]), None
-    if len(results) == 1:
-        pid = _normalize_notion_uuid(str(results[0].get("id") or "")) or str(results[0].get("id") or "")
-        return pid, _notion_title_from_item(results[0]), None
+    return _pick_notion_page_match(results, query)
+
+
+def _pick_drive_item_match(
+    files: list[Any],
+    needle: str,
+) -> tuple[str | None, str, dict[str, Any] | None]:
+    exact = [f for f in files if isinstance(f, dict) and str(f.get("name") or "").lower() == needle.lower()]
+    chosen = exact[0] if len(exact) == 1 else (files[0] if len(files) == 1 else None)
+    if isinstance(chosen, dict):
+        return str(chosen.get("id") or ""), str(chosen.get("name") or needle), None
     return None, "", {
         "status": "target_selection_required",
-        "error": f"Multiple Notion pages matched '{query}'. Specify page_id.",
-        "matches": [{"id": str(r.get("id") or ""), "title": _notion_title_from_item(r)} for r in results[:8]],
+        "error": f"Multiple Google Drive items matched '{needle}'. Specify file_id.",
+        "matches": [{"id": str(f.get("id") or ""), "name": str(f.get("name") or "")} for f in files[:8]],
     }
 
 
@@ -615,16 +657,7 @@ def _resolve_drive_item(
     files = data.get("files") if isinstance(data, dict) else []
     if not isinstance(files, list) or not files:
         return None, "", {"status": "not_found", "error": f"No Google Drive item matched '{needle}'."}
-    exact = [f for f in files if isinstance(f, dict) and str(f.get("name") or "").lower() == needle.lower()]
-    if len(exact) == 1:
-        return str(exact[0].get("id") or ""), str(exact[0].get("name") or needle), None
-    if len(files) == 1:
-        return str(files[0].get("id") or ""), str(files[0].get("name") or needle), None
-    return None, "", {
-        "status": "target_selection_required",
-        "error": f"Multiple Google Drive items matched '{needle}'. Specify file_id.",
-        "matches": [{"id": str(f.get("id") or ""), "name": str(f.get("name") or "")} for f in files[:8]],
-    }
+    return _pick_drive_item_match(files, needle)
 
 
 def _resolve_gcal_event(
@@ -723,6 +756,68 @@ def _resolve_calendar_event(
     return _resolve_outlook_event(client, api_key=api_key, account_id=account_id, query=q)
 
 
+def _resolve_gmail_target(
+    client: httpx.Client,
+    *,
+    api_key: str,
+    account_id: str,
+    query: str,
+) -> tuple[str | None, str, dict[str, Any] | None]:
+    data = _execute_composio_tool(
+        client,
+        api_key=api_key,
+        tool_slug="GMAIL_FETCH_EMAILS",
+        arguments={"query": query, "max_results": 5},
+        account_id=account_id,
+    )
+    msgs = data.get("messages") if isinstance(data, dict) else []
+    if not isinstance(msgs, list) or not msgs:
+        return None, "", {"status": "not_found", "error": f"No Gmail thread matched '{query}'."}
+    if len(msgs) == 1:
+        tid = str(msgs[0].get("threadId") or msgs[0].get("thread_id") or "")
+        return tid, str(msgs[0].get("subject") or query), None
+    return None, "", {
+        "status": "target_selection_required",
+        "error": f"Multiple Gmail threads matched '{query}'. Specify thread_id.",
+        "matches": [
+            {
+                "thread_id": str(m.get("threadId") or m.get("thread_id") or ""),
+                "subject": str(m.get("subject") or ""),
+                "from": str(m.get("sender") or m.get("from") or ""),
+            }
+            for m in msgs[:5]
+        ],
+    }
+
+
+def _resolve_outlook_email_target(
+    client: httpx.Client,
+    *,
+    api_key: str,
+    account_id: str,
+    query: str,
+) -> tuple[str | None, str, dict[str, Any] | None]:
+    resp = _proxy_request(
+        client,
+        api_key=api_key,
+        toolkit_slug="outlook",
+        endpoint="/me/messages",
+        method="GET",
+        connected_account_id=account_id,
+        query_params={"$search": f'"{query}"', "$top": "5"},
+    )
+    msgs = resp.get("value") if isinstance(resp, dict) else []
+    if not isinstance(msgs, list) or not msgs:
+        return None, "", {"status": "not_found", "error": f"No Outlook email matched '{query}'."}
+    if len(msgs) == 1:
+        return str(msgs[0].get("id") or ""), str(msgs[0].get("subject") or query), None
+    return None, "", {
+        "status": "target_selection_required",
+        "error": f"Multiple Outlook emails matched '{query}'. Specify message_id.",
+        "matches": [{"message_id": str(m.get("id") or ""), "subject": str(m.get("subject") or "")} for m in msgs[:5]],
+    }
+
+
 def _resolve_email_target(
     client: httpx.Client,
     *,
@@ -739,56 +834,30 @@ def _resolve_email_target(
         field = "thread_id" if provider == "gmail" else "message_id"
         return None, "", {"status": "error", "error": f"Provide {field} or a search query for the email to reply to."}
     if provider == "gmail":
-        data = _execute_composio_tool(
-            client,
-            api_key=api_key,
-            tool_slug="GMAIL_FETCH_EMAILS",
-            arguments={"query": q, "max_results": 5},
-            account_id=account_id,
-        )
-        msgs = data.get("messages") if isinstance(data, dict) else []
-        if not isinstance(msgs, list) or not msgs:
-            return None, "", {"status": "not_found", "error": f"No Gmail thread matched '{q}'."}
-        if len(msgs) == 1:
-            tid = str(msgs[0].get("threadId") or msgs[0].get("thread_id") or "")
-            subj = str(msgs[0].get("subject") or q)
-            return tid, subj, None
-        return None, "", {
-            "status": "target_selection_required",
-            "error": f"Multiple Gmail threads matched '{q}'. Specify thread_id.",
-            "matches": [
-                {
-                    "thread_id": str(m.get("threadId") or m.get("thread_id") or ""),
-                    "subject": str(m.get("subject") or ""),
-                    "from": str(m.get("sender") or m.get("from") or ""),
-                }
-                for m in msgs[:5]
-            ],
-        }
-    resp = _proxy_request(
-        client,
-        api_key=api_key,
-        toolkit_slug="outlook",
-        endpoint="/me/messages",
-        method="GET",
-        connected_account_id=account_id,
-        query_params={"$search": f'"{q}"', "$top": "5"},
-    )
-    msgs = resp.get("value") if isinstance(resp, dict) else []
-    if not isinstance(msgs, list) or not msgs:
-        return None, "", {"status": "not_found", "error": f"No Outlook email matched '{q}'."}
-    if len(msgs) == 1:
-        return str(msgs[0].get("id") or ""), str(msgs[0].get("subject") or q), None
-    return None, "", {
-        "status": "target_selection_required",
-        "error": f"Multiple Outlook emails matched '{q}'. Specify message_id.",
-        "matches": [{"message_id": str(m.get("id") or ""), "subject": str(m.get("subject") or "")} for m in msgs[:5]],
-    }
+        return _resolve_gmail_target(client, api_key=api_key, account_id=account_id, query=q)
+    return _resolve_outlook_email_target(client, api_key=api_key, account_id=account_id, query=q)
 
 
 # ---------------------------------------------------------------------------
 # 1. Email (Gmail & Outlook)
 # ---------------------------------------------------------------------------
+
+
+def _apply_gmail_recipients(
+    args: dict[str, Any],
+    *,
+    to_list: list[str],
+    cc_list: list[str],
+    bcc_list: list[str],
+) -> None:
+    if to_list:
+        args["recipient_email"] = to_list[0]
+    if len(to_list) > 1:
+        args["extra_recipients"] = to_list[1:]
+    if cc_list:
+        args["cc"] = cc_list
+    if bcc_list:
+        args["bcc"] = bcc_list
 
 
 def _build_gmail_step(
@@ -806,32 +875,15 @@ def _build_gmail_step(
     if action == "send":
         if not to_list or not subject or not body:
             raise ValueError("Sending an email requires 'to', 'subject', and 'body'.")
-        args: dict[str, Any] = {
-            "recipient_email": to_list[0],
-            "subject": subject,
-            "body": body,
-            "is_html": is_html,
-        }
-        if len(to_list) > 1:
-            args["extra_recipients"] = to_list[1:]
-        if cc_list:
-            args["cc"] = cc_list
-        if bcc_list:
-            args["bcc"] = bcc_list
+        args: dict[str, Any] = {"subject": subject, "body": body, "is_html": is_html}
+        _apply_gmail_recipients(args, to_list=to_list, cc_list=cc_list, bcc_list=bcc_list)
         return {"kind": "tool", "tool_slug": "GMAIL_SEND_EMAIL", "arguments": args}, "Send Email"
 
     if action == "draft":
         if not subject or not body:
             raise ValueError("Creating an email draft requires 'subject' and 'body'.")
         args = {"subject": subject, "body": body, "is_html": is_html}
-        if to_list:
-            args["recipient_email"] = to_list[0]
-        if len(to_list) > 1:
-            args["extra_recipients"] = to_list[1:]
-        if cc_list:
-            args["cc"] = cc_list
-        if bcc_list:
-            args["bcc"] = bcc_list
+        _apply_gmail_recipients(args, to_list=to_list, cc_list=cc_list, bcc_list=bcc_list)
         if thread_id:
             args["thread_id"] = thread_id
         return {"kind": "tool", "tool_slug": "GMAIL_CREATE_EMAIL_DRAFT", "arguments": args}, "Save Draft"
@@ -840,14 +892,7 @@ def _build_gmail_step(
         if not body:
             raise ValueError("Replying to an email requires 'body'.")
         args = {"thread_id": thread_id, "message_body": body, "is_html": is_html}
-        if to_list:
-            args["recipient_email"] = to_list[0]
-        if len(to_list) > 1:
-            args["extra_recipients"] = to_list[1:]
-        if cc_list:
-            args["cc"] = cc_list
-        if bcc_list:
-            args["bcc"] = bcc_list
+        _apply_gmail_recipients(args, to_list=to_list, cc_list=cc_list, bcc_list=bcc_list)
         return {"kind": "tool", "tool_slug": "GMAIL_REPLY_TO_THREAD", "arguments": args}, "Send Reply"
 
     if action == "send_draft":
@@ -917,6 +962,39 @@ def _build_outlook_mail_step(
     raise ValueError(f"Unsupported email action '{action}'. Use send, draft, reply, or send_draft.")
 
 
+def _resolve_email_toolkits(provider: str) -> list[str]:
+    prov = provider.strip().lower()
+    if prov == "gmail":
+        return ["gmail"]
+    if prov in {"outlook", "microsoft365", "m365"}:
+        return ["outlook"]
+    return ["gmail", "outlook"]
+
+
+def _build_email_preview(
+    *,
+    from_label: str,
+    to_list: list[str],
+    cc_list: list[str],
+    bcc_list: list[str],
+    subject: str,
+    target_label: str,
+    resolved_target: str,
+    draft_id: str,
+    body: str,
+) -> dict[str, Any]:
+    preview = {
+        "From": from_label,
+        "To": ", ".join(to_list) if to_list else None,
+        "CC": ", ".join(cc_list) if cc_list else None,
+        "BCC": ", ".join(bcc_list) if bcc_list else None,
+        "Subject": subject or target_label or None,
+        "Thread/Draft ID": resolved_target or draft_id or None,
+        "Body": body[:1200] if body else None,
+    }
+    return {k: v for k, v in preview.items() if v is not None}
+
+
 def prepare_email_action(
     *,
     action: str = "send",
@@ -935,14 +1013,7 @@ def prepare_email_action(
 ) -> dict[str, Any]:
     """Stage a Gmail or Outlook email write action for mandatory approval."""
     act = action.strip().lower()
-    prov = provider.strip().lower()
-    if prov == "gmail":
-        toolkits = ["gmail"]
-    elif prov in {"outlook", "microsoft365", "m365"}:
-        toolkits = ["outlook"]
-    else:
-        toolkits = ["gmail", "outlook"]
-    acc, err = _resolve_action_account(toolkits, account)
+    acc, err = _resolve_action_account(_resolve_email_toolkits(provider), account)
     if err or acc is None:
         return err or {"status": "error", "error": "Unable to resolve email account."}
 
@@ -951,8 +1022,11 @@ def prepare_email_action(
     to_list = _validate_emails(_parse_str_list(to), "to")
     cc_list = _validate_emails(_parse_str_list(cc), "cc")
     bcc_list = _validate_emails(_parse_str_list(bcc), "bcc")
+    subj_clean = subject.strip()
+    body_clean = body.strip()
+    draft_clean = draft_id.strip()
     resolved_target = thread_id.strip()
-    target_label = subject.strip()
+    target_label = subj_clean
 
     if act == "reply" and not resolved_target:
         api_key = _require_composio_key()
@@ -970,11 +1044,11 @@ def prepare_email_action(
             to_list=to_list,
             cc_list=cc_list,
             bcc_list=bcc_list,
-            subject=subject.strip(),
-            body=body.strip(),
+            subject=subj_clean,
+            body=body_clean,
             is_html=is_html,
             thread_id=resolved_target,
-            draft_id=draft_id.strip(),
+            draft_id=draft_clean,
         )
     else:
         step, btn = _build_outlook_mail_step(
@@ -982,31 +1056,32 @@ def prepare_email_action(
             to_list=to_list,
             cc_list=cc_list,
             bcc_list=bcc_list,
-            subject=subject.strip(),
-            body=body.strip(),
+            subject=subj_clean,
+            body=body_clean,
             is_html=is_html,
             message_id=resolved_target,
-            draft_id=draft_id.strip(),
+            draft_id=draft_clean,
         )
 
     from_label = _account_display(acc)
     target_desc = ", ".join(to_list) or target_label or draft_id or "draft"
-    summary = f"{btn} via {from_label} → {target_desc}"
-    preview = {
-        "From": from_label,
-        "To": ", ".join(to_list) if to_list else None,
-        "CC": ", ".join(cc_list) if cc_list else None,
-        "BCC": ", ".join(bcc_list) if bcc_list else None,
-        "Subject": subject.strip() or target_label or None,
-        "Thread/Draft ID": resolved_target or draft_id.strip() or None,
-        "Body": body.strip()[:1200] if body.strip() else None,
-    }
+    preview = _build_email_preview(
+        from_label=from_label,
+        to_list=to_list,
+        cc_list=cc_list,
+        bcc_list=bcc_list,
+        subject=subj_clean,
+        target_label=target_label,
+        resolved_target=resolved_target,
+        draft_id=draft_clean,
+        body=body_clean,
+    )
     entry = queue_pending_action(
         app=tk,
         action=f"email_{act}",
         button_label=btn,
-        summary=summary,
-        preview_fields={k: v for k, v in preview.items() if v is not None},
+        summary=f"{btn} via {from_label} → {target_desc}",
+        preview_fields=preview,
         account=acc,
         steps=[step],
         app_dir=app_dir,
@@ -1017,6 +1092,12 @@ def prepare_email_action(
 # ---------------------------------------------------------------------------
 # 2. Calendar (Google Calendar & Outlook Calendar)
 # ---------------------------------------------------------------------------
+
+
+def _set_truthy_fields(target: dict[str, Any], pairs: tuple[tuple[str, Any], ...]) -> None:
+    for key, val in pairs:
+        if val:
+            target[key] = val
 
 
 def _build_gcal_step(
@@ -1046,30 +1127,25 @@ def _build_gcal_step(
             args["start_datetime"] = start_time
             if end_time:
                 args["end_datetime"] = end_time
-        if timezone:
-            args["timezone"] = timezone
-        if description:
-            args["description"] = description
-        if location:
-            args["location"] = location
-        if attendees:
-            args["attendees"] = attendees
+        _set_truthy_fields(
+            args,
+            (("timezone", timezone), ("description", description), ("location", location), ("attendees", attendees)),
+        )
         return {"kind": "tool", "tool_slug": "GOOGLECALENDAR_CREATE_EVENT", "arguments": args}, "Create Event"
 
     if action == "update":
         args = {"calendar_id": cal_id, "event_id": event_id}
-        if title:
-            args["summary"] = title
-        if start_time:
-            args["start_time"] = start_time
-        if end_time:
-            args["end_time"] = end_time
-        if timezone:
-            args["timezone"] = timezone
-        if location:
-            args["location"] = location
-        if attendees:
-            args["attendees"] = attendees
+        _set_truthy_fields(
+            args,
+            (
+                ("summary", title),
+                ("start_time", start_time),
+                ("end_time", end_time),
+                ("timezone", timezone),
+                ("location", location),
+                ("attendees", attendees),
+            ),
+        )
         return {"kind": "tool", "tool_slug": "GOOGLECALENDAR_PATCH_EVENT", "arguments": args}, "Update Event"
 
     if action == "delete":
@@ -1141,6 +1217,42 @@ def _build_outlook_cal_step(
     raise ValueError(f"Unsupported calendar action '{action}'. Use create, update, or delete.")
 
 
+def _resolve_calendar_toolkits(provider: str) -> list[str]:
+    prov = provider.strip().lower()
+    if prov in {"googlecalendar", "google", "gcal"}:
+        return ["googlecalendar"]
+    if prov in {"outlook", "microsoft365", "m365"}:
+        return ["outlook"]
+    return ["googlecalendar", "outlook"]
+
+
+def _build_calendar_preview(
+    *,
+    cal_label: str,
+    title: str,
+    event_label: str,
+    start_time: str,
+    end_time: str,
+    timezone: str,
+    location: str,
+    attendee_list: list[str],
+    description: str,
+    resolved_event_id: str,
+) -> dict[str, Any]:
+    preview = {
+        "Calendar": cal_label,
+        "Title": title or event_label or None,
+        "Start": start_time or None,
+        "End": end_time or None,
+        "Timezone": timezone or None,
+        "Location": location or None,
+        "Attendees": ", ".join(attendee_list) if attendee_list else None,
+        "Description": description[:600] if description else None,
+        "Event ID": resolved_event_id or None,
+    }
+    return {k: v for k, v in preview.items() if v is not None}
+
+
 def prepare_calendar_action(
     *,
     action: str = "create",
@@ -1163,21 +1275,21 @@ def prepare_calendar_action(
 ) -> dict[str, Any]:
     """Stage a Google Calendar or Outlook Calendar write action for mandatory approval."""
     act = action.strip().lower()
-    prov = provider.strip().lower()
-    toolkits = (
-        ["googlecalendar"]
-        if prov in {"googlecalendar", "google", "gcal"}
-        else (["outlook"] if prov in {"outlook", "microsoft365", "m365"} else ["googlecalendar", "outlook"])
-    )
-    acc, err = _resolve_action_account(toolkits, account)
+    acc, err = _resolve_action_account(_resolve_calendar_toolkits(provider), account)
     if err or acc is None:
         return err or {"status": "error", "error": "Unable to resolve calendar account."}
 
     tk = str(acc["toolkit"])
     acc_id = str(acc["id"])
     attendee_list = _validate_emails(_parse_str_list(attendees), "attendees")
+    title_clean = title.strip()
+    start_clean = start_time.strip()
+    end_clean = end_time.strip()
+    tz_clean = timezone.strip()
+    desc_clean = description.strip()
+    loc_clean = location.strip()
     resolved_event_id = event_id.strip()
-    event_label = title.strip() or event_query.strip()
+    event_label = title_clean or event_query.strip()
 
     if act in {"update", "delete"} and not resolved_event_id:
         api_key = _require_composio_key()
@@ -1198,12 +1310,12 @@ def prepare_calendar_action(
     if tk == "googlecalendar":
         step, btn = _build_gcal_step(
             action=act,
-            title=title.strip(),
-            start_time=start_time.strip(),
-            end_time=end_time.strip(),
-            timezone=timezone.strip(),
-            description=description.strip(),
-            location=location.strip(),
+            title=title_clean,
+            start_time=start_clean,
+            end_time=end_clean,
+            timezone=tz_clean,
+            description=desc_clean,
+            location=loc_clean,
             attendees=attendee_list,
             all_day=all_day,
             calendar_id=calendar_id,
@@ -1213,12 +1325,12 @@ def prepare_calendar_action(
     else:
         step, btn = _build_outlook_cal_step(
             action=act,
-            title=title.strip(),
-            start_time=start_time.strip(),
-            end_time=end_time.strip(),
-            timezone=timezone.strip(),
-            description=description.strip(),
-            location=location.strip(),
+            title=title_clean,
+            start_time=start_clean,
+            end_time=end_clean,
+            timezone=tz_clean,
+            description=desc_clean,
+            location=loc_clean,
             attendees=attendee_list,
             all_day=all_day,
             online_meeting=online_meeting,
@@ -1227,24 +1339,24 @@ def prepare_calendar_action(
         )
 
     cal_label = _account_display(acc)
-    summary = f"{btn} on {cal_label}: {event_label or resolved_event_id}"
-    preview = {
-        "Calendar": cal_label,
-        "Title": title.strip() or event_label or None,
-        "Start": start_time.strip() or None,
-        "End": end_time.strip() or None,
-        "Timezone": timezone.strip() or None,
-        "Location": location.strip() or None,
-        "Attendees": ", ".join(attendee_list) if attendee_list else None,
-        "Description": description.strip()[:600] if description.strip() else None,
-        "Event ID": resolved_event_id or None,
-    }
+    preview = _build_calendar_preview(
+        cal_label=cal_label,
+        title=title_clean,
+        event_label=event_label,
+        start_time=start_clean,
+        end_time=end_clean,
+        timezone=tz_clean,
+        location=loc_clean,
+        attendee_list=attendee_list,
+        description=desc_clean,
+        resolved_event_id=resolved_event_id,
+    )
     entry = queue_pending_action(
         app=tk,
         action=f"calendar_{act}",
         button_label=btn,
-        summary=summary,
-        preview_fields={k: v for k, v in preview.items() if v is not None},
+        summary=f"{btn} on {cal_label}: {event_label or resolved_event_id}",
+        preview_fields=preview,
         account=acc,
         steps=[step],
         app_dir=app_dir,
@@ -1272,31 +1384,24 @@ def _build_hubspot_props(
     note_body: str,
 ) -> dict[str, Any]:
     props = {str(k): v for k, v in base_props.items() if v is not None and v != ""}
-    if obj_type == "contacts":
-        contact_pairs = (
+    field_map: dict[str, tuple[tuple[str, str], ...]] = {
+        "contacts": (
             ("email", email),
             ("firstname", first_name),
             ("lastname", last_name),
             ("company", company),
             ("phone", phone),
             ("jobtitle", title),
-        )
-        for k, v in contact_pairs:
-            if v and k not in props:
-                props[k] = v
-    elif obj_type == "companies":
-        for k, v in (("name", company or title), ("phone", phone)):
-            if v and k not in props:
-                props[k] = v
-    elif obj_type == "deals":
-        for k, v in (("dealname", title), ("dealstage", stage), ("amount", amount)):
-            if v and k not in props:
-                props[k] = v
-    elif obj_type == "notes":
-        if note_body and "hs_note_body" not in props:
-            props["hs_note_body"] = note_body
-        if "hs_timestamp" not in props:
-            props["hs_timestamp"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+        ),
+        "companies": (("name", company or title), ("phone", phone)),
+        "deals": (("dealname", title), ("dealstage", stage), ("amount", amount)),
+        "notes": (("hs_note_body", note_body),),
+    }
+    for k, v in field_map.get(obj_type, ()):
+        if v and k not in props:
+            props[k] = v
+    if obj_type == "notes" and "hs_timestamp" not in props:
+        props["hs_timestamp"] = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     return props
 
 
@@ -1378,6 +1483,52 @@ def _build_crm_update_plan(
     return steps, btn, f"{btn} in HubSpot: {olabel}", None
 
 
+def _resolve_crm_association(
+    client: httpx.Client,
+    *,
+    api_key: str,
+    acc_id: str,
+    associate_to_type: str,
+    associate_to_id: str,
+    associate_to_query: str,
+) -> tuple[str, str, str, dict[str, Any] | None]:
+    assoc_type = _HUBSPOT_OBJECT_TYPES.get(associate_to_type.strip().lower(), "")
+    assoc_id = associate_to_id.strip()
+    assoc_label = assoc_id
+    if assoc_type and not assoc_id and associate_to_query.strip():
+        aid, alabel, aerr = _resolve_hubspot_object(
+            client, api_key=api_key, account_id=acc_id, object_type=assoc_type, query=associate_to_query
+        )
+        if aerr or not aid:
+            fallback_err = {"status": "error", "error": f"Could not find HubSpot {assoc_type[:-1]} to link."}
+            return "", "", "", aerr or fallback_err
+        assoc_id, assoc_label = aid, alabel
+    return assoc_type, assoc_id, assoc_label, None
+
+
+def _build_crm_associate_plan(
+    *,
+    base_props: dict[str, Any],
+    title: str,
+    object_id: str,
+    assoc_type: str,
+    assoc_id: str,
+    assoc_label: str,
+    preview: dict[str, Any],
+) -> tuple[list[dict[str, Any]], str, str]:
+    from_type = _HUBSPOT_OBJECT_TYPES.get(str(base_props.get("from_type") or title).strip().lower(), "")
+    oid = object_id.strip()
+    if not from_type or not assoc_type or not oid or not assoc_id:
+        raise ValueError(
+            "Associating records requires from_type, object_id, associate_to_type, and associate_to_id."
+        )
+    assoc_ep = f"/crm/v4/objects/{from_type}/{oid}/associations/default/{assoc_type}/{assoc_id}"
+    steps: list[dict[str, Any]] = [{"kind": "proxy", "toolkit_slug": "hubspot", "method": "PUT", "endpoint": assoc_ep}]
+    preview["Link"] = f"{from_type} {oid} ↔ {assoc_type} {assoc_label}"
+    summary = f"Link HubSpot {from_type[:-1]} {oid} with {assoc_type[:-1]} {assoc_label}"
+    return steps, "Link CRM", summary
+
+
 def prepare_crm_action(
     *,
     action: str,
@@ -1422,19 +1573,19 @@ def prepare_crm_action(
     preview: dict[str, Any] = {"Account": _account_display(acc)}
 
     with httpx.Client(timeout=20.0) as client:
-        assoc_type = _HUBSPOT_OBJECT_TYPES.get(associate_to_type.strip().lower(), "")
-        assoc_id = associate_to_id.strip()
-        assoc_label = assoc_id
-        if assoc_type and not assoc_id and associate_to_query.strip():
-            aid, alabel, aerr = _resolve_hubspot_object(
-                client, api_key=api_key, account_id=acc_id, object_type=assoc_type, query=associate_to_query
-            )
-            if aerr or not aid:
-                return aerr or {"status": "error", "error": f"Could not find HubSpot {assoc_type[:-1]} to link."}
-            assoc_id, assoc_label = aid, alabel
+        assoc_type, assoc_id, assoc_label, aerr = _resolve_crm_association(
+            client,
+            api_key=api_key,
+            acc_id=acc_id,
+            associate_to_type=associate_to_type,
+            associate_to_id=associate_to_id,
+            associate_to_query=associate_to_query,
+        )
+        if aerr:
+            return aerr
 
-        if act in create_map:
-            obj_type, btn = create_map[act]
+        if act in create_map or act in update_map:
+            obj_type, btn = create_map[act] if act in create_map else update_map[act]
             props = _build_hubspot_props(
                 obj_type=obj_type,
                 base_props=base_props,
@@ -1448,58 +1599,44 @@ def prepare_crm_action(
                 amount=amount.strip(),
                 note_body=note_body.strip(),
             )
-            steps, btn, summary = _build_crm_create_plan(
-                act=act,
-                obj_type=obj_type,
-                btn=btn,
-                props=props,
+            if act in create_map:
+                steps, btn, summary = _build_crm_create_plan(
+                    act=act,
+                    obj_type=obj_type,
+                    btn=btn,
+                    props=props,
+                    assoc_type=assoc_type,
+                    assoc_id=assoc_id,
+                    assoc_label=assoc_label,
+                    preview=preview,
+                )
+            else:
+                lookup_q = query.strip() or email.strip() or title.strip() or company.strip()
+                upd_steps, btn, summary, uerr = _build_crm_update_plan(
+                    client,
+                    api_key=api_key,
+                    acc_id=acc_id,
+                    act=act,
+                    obj_type=obj_type,
+                    btn=btn,
+                    object_id=object_id,
+                    lookup_q=lookup_q,
+                    props=props,
+                    preview=preview,
+                )
+                if uerr or upd_steps is None:
+                    return uerr or {"status": "error", "error": "Could not build CRM update."}
+                steps = upd_steps
+        elif act == "associate":
+            steps, btn, summary = _build_crm_associate_plan(
+                base_props=base_props,
+                title=title,
+                object_id=object_id,
                 assoc_type=assoc_type,
                 assoc_id=assoc_id,
                 assoc_label=assoc_label,
                 preview=preview,
             )
-        elif act in update_map:
-            obj_type, btn = update_map[act]
-            props = _build_hubspot_props(
-                obj_type=obj_type,
-                base_props=base_props,
-                email=email.strip(),
-                first_name=first_name.strip(),
-                last_name=last_name.strip(),
-                company=company.strip(),
-                phone=phone.strip(),
-                title=title.strip(),
-                stage=stage.strip(),
-                amount=amount.strip(),
-                note_body=note_body.strip(),
-            )
-            lookup_q = query.strip() or email.strip() or title.strip() or company.strip()
-            upd_steps, btn, summary, uerr = _build_crm_update_plan(
-                client,
-                api_key=api_key,
-                acc_id=acc_id,
-                act=act,
-                obj_type=obj_type,
-                btn=btn,
-                object_id=object_id,
-                lookup_q=lookup_q,
-                props=props,
-                preview=preview,
-            )
-            if uerr or upd_steps is None:
-                return uerr or {"status": "error", "error": "Could not build CRM update."}
-            steps = upd_steps
-        elif act == "associate":
-            from_type = _HUBSPOT_OBJECT_TYPES.get(str(base_props.get("from_type") or title).strip().lower(), "")
-            if not from_type or not assoc_type or not object_id.strip() or not assoc_id:
-                raise ValueError(
-                    "Associating records requires from_type, object_id, associate_to_type, and associate_to_id."
-                )
-            btn = "Link CRM"
-            assoc_ep = f"/crm/v4/objects/{from_type}/{object_id.strip()}/associations/default/{assoc_type}/{assoc_id}"
-            steps = [{"kind": "proxy", "toolkit_slug": "hubspot", "method": "PUT", "endpoint": assoc_ep}]
-            preview["Link"] = f"{from_type} {object_id.strip()} ↔ {assoc_type} {assoc_label}"
-            summary = f"Link HubSpot {from_type[:-1]} {object_id.strip()} with {assoc_type[:-1]} {assoc_label}"
         else:
             raise ValueError(
                 f"Unsupported CRM action '{action}'. Use create_contact, update_contact, "
@@ -2054,6 +2191,38 @@ def _build_drive_share_plan(
     return step, "Share File", f"Share '{flabel}' with {target_who} ({grole})", preview, None
 
 
+def _build_drive_update_plan(
+    client: httpx.Client,
+    *,
+    api_key: str,
+    acc: dict[str, Any],
+    file_id: str,
+    file_name: str,
+    name: str,
+    description: str,
+) -> tuple[dict[str, Any] | None, str, str, dict[str, Any], dict[str, Any] | None]:
+    fid, flabel, ferr = _resolve_drive_item(
+        client, api_key=api_key, account_id=str(acc["id"]), item_id=file_id, item_name=file_name
+    )
+    if ferr or not fid:
+        return None, "", "", {}, ferr or {"status": "error", "error": "Could not resolve Google Drive file."}
+    args: dict[str, Any] = {"fileId": fid}
+    if name.strip():
+        args["title"] = name.strip()
+    if description.strip():
+        args["description"] = description.strip()
+    if len(args) == 1:
+        raise ValueError("Provide 'name' or 'description' to update on Google Drive.")
+    step = {"kind": "tool", "tool_slug": "GOOGLEDRIVE_UPDATE_FILE_METADATA_PATCH", "arguments": args}
+    preview = {
+        "Account": _account_display(acc),
+        "File": f"{flabel} ({fid})",
+        "New Name": name.strip() or None,
+        "Description": description.strip() or None,
+    }
+    return step, "Update File", f"Update Google Drive file '{flabel}'", preview, None
+
+
 def prepare_drive_action(
     *,
     action: str = "create_file",
@@ -2093,26 +2262,15 @@ def prepare_drive_action(
                 folder_name=folder_name,
             )
         elif act == "update_metadata":
-            fid, flabel, ferr = _resolve_drive_item(
-                client, api_key=api_key, account_id=str(acc["id"]), item_id=file_id, item_name=file_name
+            step, btn, summary, preview, plan_err = _build_drive_update_plan(
+                client,
+                api_key=api_key,
+                acc=acc,
+                file_id=file_id,
+                file_name=file_name,
+                name=name,
+                description=description,
             )
-            if ferr or not fid:
-                return ferr or {"status": "error", "error": "Could not resolve Google Drive file."}
-            args: dict[str, Any] = {"fileId": fid}
-            if name.strip():
-                args["title"] = name.strip()
-            if description.strip():
-                args["description"] = description.strip()
-            if len(args) == 1:
-                raise ValueError("Provide 'name' or 'description' to update on Google Drive.")
-            step = {"kind": "tool", "tool_slug": "GOOGLEDRIVE_UPDATE_FILE_METADATA_PATCH", "arguments": args}
-            btn, summary, plan_err = "Update File", f"Update Google Drive file '{flabel}'", None
-            preview = {
-                "Account": _account_display(acc),
-                "File": f"{flabel} ({fid})",
-                "New Name": name.strip() or None,
-                "Description": description.strip() or None,
-            }
         elif act == "share":
             step, btn, summary, preview, plan_err = _build_drive_share_plan(
                 client,
