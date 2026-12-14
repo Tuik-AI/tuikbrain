@@ -67,7 +67,7 @@ def load_env() -> None:
 class ModelsConfig:
     embedding: str = "google/gemini-embedding-2"
     embedding_dims: int = 1536
-    query: str = "deepseek/deepseek-v4.1-flash-1017"
+    query: str = "deepseek/deepseek-v4.1-flash-1214"
     query_fallback: str = "anthropic/claude-haiku-5.5"
     vision: str = "google/gemini-4-hydrogen"
     enrich: str = "google/gemini-4-hydrogen"
