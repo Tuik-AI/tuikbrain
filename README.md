@@ -188,7 +188,7 @@ sudo -u postgres psql -d tuikbrain -c "CREATE EXTENSION IF NOT EXISTS vector; CR
 curl -LsSf https://astral.sh/uv/install.sh | sh
 export PATH="$HOME/.local/bin:$PATH"
 
-uv tool install "git+https://github.com/Tuik-AI/tuikbrain.git@v0.2.0"
+uv tool install "git+https://github.com/Tuik-AI/tuikbrain.git@v0.2.1"
 # Or from a local clone for development:
 # git clone https://github.com/Tuik-AI/tuikbrain.git && cd tuikbrain && uv tool install --force --editable .
 
