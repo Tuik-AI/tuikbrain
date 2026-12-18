@@ -48,3 +48,41 @@ jobs:
 
       - name: Publish distributions to PyPI
         uses: pypa/gh-action-pypi-publish@release/v1
+
+  publish-mcp:
+    name: Publish to Official MCP Registry
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Wait for PyPI metadata propagation
+        run: |
+          VERSION=$(python3 -c 'import json; print(json.load(open("server.json"))["version"])')
+          for i in $(seq 1 12); do
+            if curl -fsS "https://pypi.org/pypi/tuikbrain/${VERSION}/json" | grep -q "mcp-name: io.github.Tuik-AI/tuikbrain"; then
+              echo "PyPI metadata live for tuikbrain ${VERSION}"
+              exit 0
+            fi
+            echo "Waiting for PyPI propagation (${i}/12)..."
+            sleep 5
+          done
+          echo "Timed out waiting for PyPI metadata"
+          exit 1
+
+      - name: Install mcp-publisher
+        run: |
+          set -euo pipefail
+          curl -fsSL -o mcp-publisher.tar.gz \
+            "https://github.com/modelcontextprotocol/registry/releases/latest/download/mcp-publisher_linux_amd64.tar.gz"
+          tar -xzf mcp-publisher.tar.gz
+          chmod +x ./mcp-publisher
+
+      - name: Authenticate to MCP Registry via GitHub OIDC
+        run: ./mcp-publisher login github-oidc
+
+      - name: Publish server.json to Official MCP Registry
+        run: ./mcp-publisher publish

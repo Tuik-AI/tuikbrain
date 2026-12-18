@@ -70,7 +70,7 @@ Even if you're not a developer, you only have to run these commands once on macO
 Runs a private PostgreSQL + `pgvector` database strictly on your own machine (`127.0.0.1:5432`):
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/Tuik-AI/tuikbrain/v0.2.2/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/Tuik-AI/tuikbrain/v0.2.3/docker-compose.yml
 TUIKBRAIN_PG_PASSWORD=pick_a_strong_password docker compose up -d
 ```
 

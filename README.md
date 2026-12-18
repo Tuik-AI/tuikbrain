@@ -281,3 +281,5 @@ Because Tuik Brain is open source, adding a new app or letting your agent talk t
 ## 👋 Wrap-Up
 
 We built Tuik Brain at [tuik.ai](https://tuik.ai) to ensure our customers have a plug and play and open-source second brain solution that does more than reading markdowns. But at the same time it does not require a technical background to set it up.
+
+<!-- mcp-name: io.github.Tuik-AI/tuikbrain -->

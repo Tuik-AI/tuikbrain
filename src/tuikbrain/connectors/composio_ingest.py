@@ -303,7 +303,7 @@ def connect_composio_key(api_key: str, *, user_id: str = DEFAULT_COMPOSIO_USER_I
                     "params": {
                         "protocolVersion": "2025-03-26",
                         "capabilities": {},
-                        "clientInfo": {"name": "tuikbrain", "version": "0.2.2"},
+                        "clientInfo": {"name": "tuikbrain", "version": "0.2.3"},
                     },
                 },
             )
