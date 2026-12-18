@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "tuikbrain": {
+      "command": "tuikbrain",
+      "args": ["mcp"]
+    }
+  }
+}

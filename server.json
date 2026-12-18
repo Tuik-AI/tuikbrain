@@ -1,0 +1,12 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.Tuik-AI/tuikbrain",
+  "title": "Tuik Brain",
+  "description": "Self-hosted multimodal second brain MCP server: Markdown, pgvector search, and 10 Composio apps.",
+  "websiteUrl": "https://tuik.ai/agents/second-brain-agent",
+  "repository": {
+    "url": "https://github.com/Tuik-AI/tuikbrain",
+    "source": "github"
+  },
+  "version": "0.2.1"
+}

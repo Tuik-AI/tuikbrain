@@ -1,0 +1,14 @@
+{
+  "name": "tuikbrain",
+  "version": "0.2.1",
+  "description": "Self-hosted multimodal second brain over MCP: plain Markdown notes, pgvector hybrid search, voice and image capture, follow-ups, and 10 Composio app connectors.",
+  "author": {
+    "name": "Tuik AI",
+    "url": "https://tuik.ai"
+  },
+  "homepage": "https://tuik.ai/agents/second-brain-agent",
+  "repository": "https://github.com/Tuik-AI/tuikbrain",
+  "license": "MIT",
+  "mcpServers": "./.mcp.json",
+  "skills": "./hermes-plugin/skills/"
+}

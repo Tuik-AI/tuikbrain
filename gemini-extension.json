@@ -1,0 +1,11 @@
+{
+  "name": "tuikbrain",
+  "version": "0.2.1",
+  "description": "Self-hosted multimodal second brain MCP server backed by plain Markdown files and PostgreSQL pgvector.",
+  "mcpServers": {
+    "tuikbrain": {
+      "command": "tuikbrain",
+      "args": ["mcp"]
+    }
+  }
+}
