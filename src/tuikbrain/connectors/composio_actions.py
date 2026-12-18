@@ -21,9 +21,10 @@ import contextlib
 import json
 import logging
 import re
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 
@@ -1226,6 +1227,71 @@ def _resolve_calendar_toolkits(provider: str) -> list[str]:
     return ["googlecalendar", "outlook"]
 
 
+def _format_calendar_when(start_time: str, end_time: str, timezone: str, all_day: bool) -> str:
+    if not start_time:
+        return ""
+    if all_day:
+        s_day = start_time[:10]
+        e_day = end_time[:10] if end_time else ""
+        return f"{s_day} to {e_day}" if (e_day and e_day != s_day) else s_day
+    start_disp = start_time.replace("T", " ")
+    if len(start_disp) == 19 and start_disp.endswith(":00"):
+        start_disp = start_disp[:16]
+    end_disp = ""
+    if end_time:
+        e_norm = end_time.replace("T", " ")
+        if len(e_norm) == 19 and e_norm.endswith(":00"):
+            e_norm = e_norm[:16]
+        if e_norm[:10] == start_disp[:10] and len(e_norm) >= 16:
+            end_disp = e_norm[11:]
+        else:
+            end_disp = e_norm
+    span = f"{start_disp}-{end_disp}" if end_disp else start_disp
+    return f"{span} {timezone}".strip() if timezone else span
+
+
+def _calendar_time_diagnostics(
+    *,
+    action: str,
+    start_time: str,
+    timezone: str,
+    all_day: bool,
+) -> tuple[str, str]:
+    now_utc = datetime.now(UTC)
+    now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    if action != "create" or not start_time:
+        return now_iso, ""
+    tz_obj: Any = UTC
+    if timezone:
+        with contextlib.suppress(ZoneInfoNotFoundError, ValueError):
+            tz_obj = ZoneInfo(timezone)
+    if all_day:
+        try:
+            start_day = datetime.strptime(start_time[:10], "%Y-%m-%d").date()
+        except ValueError:
+            return now_iso, ""
+        today_local = now_utc.astimezone(tz_obj).date()
+        if start_day < today_local:
+            return now_iso, (
+                f"Start date {start_time[:10]} is in the past (today is {today_local.isoformat()}). "
+                "Verify the intended date before asking the user to approve, or restage with the right date."
+            )
+        return now_iso, ""
+    try:
+        parsed = datetime.fromisoformat(start_time.replace("Z", "+00:00"))
+    except ValueError:
+        return now_iso, ""
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=tz_obj)
+    if parsed.astimezone(UTC) < (now_utc - timedelta(minutes=5)):
+        tz_note = f" {timezone}" if timezone else ""
+        return now_iso, (
+            f"Start time {start_time}{tz_note} is in the past (current UTC time is {now_iso}). "
+            "Verify the intended date before asking the user to approve, or restage with the right date."
+        )
+    return now_iso, ""
+
+
 def _build_calendar_preview(
     *,
     cal_label: str,
@@ -1351,17 +1417,29 @@ def prepare_calendar_action(
         description=desc_clean,
         resolved_event_id=resolved_event_id,
     )
+    when_str = _format_calendar_when(start_clean, end_clean, tz_clean, all_day)
+    when_suffix = f" ({when_str})" if when_str else ""
     entry = queue_pending_action(
         app=tk,
         action=f"calendar_{act}",
         button_label=btn,
-        summary=f"{btn} on {cal_label}: {event_label or resolved_event_id}",
+        summary=f"{btn} on {cal_label}: {event_label or resolved_event_id}{when_suffix}",
         preview_fields=preview,
         account=acc,
         steps=[step],
         app_dir=app_dir,
     )
-    return public_pending_view(entry)
+    view = public_pending_view(entry)
+    now_iso, past_warn = _calendar_time_diagnostics(
+        action=act,
+        start_time=start_clean,
+        timezone=tz_clean,
+        all_day=all_day,
+    )
+    view["current_time_utc"] = now_iso
+    if past_warn:
+        view["warning"] = past_warn
+    return view
 
 
 # ---------------------------------------------------------------------------
@@ -2307,12 +2385,27 @@ def prepare_drive_action(
 # ---------------------------------------------------------------------------
 
 
+def _iter_result_dicts(items: list[Any], *, max_depth: int = 3) -> list[dict[str, Any]]:
+    flattened: list[dict[str, Any]] = []
+    queue: list[tuple[Any, int]] = [(item, 0) for item in items]
+    while queue:
+        cur, depth = queue.pop(0)
+        if not isinstance(cur, dict):
+            continue
+        flattened.append(cur)
+        if depth >= max_depth:
+            continue
+        for nested_key in ("response_data", "data", "event", "result", "item"):
+            nested = cur.get(nested_key)
+            if isinstance(nested, dict):
+                queue.append((nested, depth + 1))
+    return flattened
+
+
 def _extract_result_ref(results: list[Any]) -> tuple[str, str]:
     res_id = ""
     res_url = ""
-    for item in results:
-        if not isinstance(item, dict):
-            continue
+    for item in _iter_result_dicts(results):
         if not res_id:
             for key in ("id", "event_id", "message_id", "thread_id", "ts", "page_id", "file_id"):
                 val = item.get(key)
@@ -2320,7 +2413,7 @@ def _extract_result_ref(results: list[Any]) -> tuple[str, str]:
                     res_id = str(val)
                     break
         if not res_url:
-            for key in ("url", "htmlLink", "webLink", "webViewLink", "permalink"):
+            for key in ("url", "htmlLink", "html_link", "webLink", "web_link", "webViewLink", "web_view_link", "permalink"):
                 val = item.get(key)
                 if val:
                     res_url = str(val)
