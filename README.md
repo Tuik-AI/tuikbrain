@@ -206,6 +206,10 @@ tuikbrain init --vault ~/brain
 tuikbrain doctor
 ```
 
+**Using Claude Code, Cursor, Codex, or Hermes Agent?** Paste this prompt so your coding agent handles setup for you:
+
+> Install `tuikbrain` (`uv tool install tuikbrain`), start PostgreSQL with pgvector using `docker-compose.yml` from `https://github.com/Tuik-AI/tuikbrain`, run `tuikbrain init --vault ~/brain` and `tuikbrain doctor`, and register `tuikbrain mcp` as an MCP server.
+
 ### Step 3: Connect your apps &amp; test it
 
 ```bash
@@ -266,7 +270,7 @@ For **Claude Desktop**, **Cursor**, **ChatGPT Desktop**, or manual Hermes setup,
 
 #### Option C: Free Telegram Agent
 
-Want an always-on agent running on Telegram connected to your brain without setting it up yourself? Grab it for free from the [**tuik AI agent catalog**](https://tuik.ai/agent-catalog).
+Want an always-on agent running on Telegram connected to your brain without setting it up yourself? Grab it for free from the [**tuik Second Brain Agent**](https://tuik.ai/agents/second-brain-agent) page.
 
 ---
 
