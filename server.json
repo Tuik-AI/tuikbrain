@@ -8,5 +8,37 @@
     "url": "https://github.com/Tuik-AI/tuikbrain",
     "source": "github"
   },
-  "version": "0.2.1"
+  "version": "0.2.2",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "registryBaseUrl": "https://pypi.org",
+      "identifier": "tuikbrain",
+      "version": "0.2.2",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "mcp"
+        }
+      ],
+      "environmentVariables": [
+        {
+          "name": "TUIKBRAIN_DB_URL",
+          "description": "PostgreSQL + pgvector connection string",
+          "isRequired": false,
+          "isSecret": true
+        },
+        {
+          "name": "OPENROUTER_API_KEY",
+          "description": "OpenRouter API key for embeddings and model calls",
+          "isRequired": false,
+          "isSecret": true
+        }
+      ]
+    }
+  ]
 }
