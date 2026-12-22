@@ -69,7 +69,7 @@ GBrain proved that keeping notes as plain Markdown files backed by a fast search
 
 ## ✨ What Tuik Brain Can Do
 
-Every action below works by chatting naturally inside your connected harness (Claude, ChatGPT, Cursor, Hermes Agent, or Telegram), or directly from the command line.
+Every action below works by chatting naturally inside your connected AI app (Claude, ChatGPT, Cursor, Hermes Agent, or Telegram), or directly from the command line.
 
 ### 📝 Save, edit, and organize without losing anything
 - **Save anything quickly:** Tell it to remember a note, person, company, project, meeting, idea, or research topic, and it files it cleanly as a plain Markdown file you can also open in Obsidian anytime.
@@ -117,7 +117,7 @@ Tuik Brain supports **8 quiet background jobs** (pre-wired automatically in the 
 
 ## 🤖 Free Telegram Agent (Optional)
 
-If you want a private AI assistant running 24/7 on Telegram connected to your brain, you can get it set up **for free** through the [**tuik AI agent catalog**](https://tuik.ai/agent-catalog). You keep full ownership of your server and API keys, with zero per-seat or subscription fee from tuik.
+If you want a private AI assistant running 24/7 on Telegram connected to your brain, you can get it set up **for free** through the [**tuik Second Brain Agent**](https://tuik.ai/agents/second-brain-agent) page. You keep full ownership of your server and API keys, with zero per-seat or subscription fee from tuik.
 
 If you're using that optional Telegram setup, you also get one-tap shortcuts:
 
@@ -157,11 +157,11 @@ You can run Tuik Brain on any Ubuntu or Debian Linux server, or keep it running 
 
 ## 🛠️ 5-Minute Setup
 
-Even if you're not a developer, you only have to run these commands once on macOS, Windows, or Linux (Python 3.11–3.13 and Postgres 15+ with `pgvector`).
+Even if you're not a developer, you only have to run these commands once on macOS, Windows, or Linux (Python 3.11 to 3.13 and Postgres 15+ with `pgvector`).
 
 ### Step 1: Prepare your database
 
-#### Option A: Docker (1 command — macOS, Windows, or Linux)
+#### Option A: Docker (1 command on macOS, Windows, or Linux)
 
 Uses the bundled [`docker-compose.yml`](https://github.com/Tuik-AI/tuikbrain/blob/main/docker-compose.yml) (binds strictly to `127.0.0.1:5432` with `pgvector/pgvector:pg16` and persistent storage):
 
@@ -170,7 +170,7 @@ curl -fsSLO https://raw.githubusercontent.com/Tuik-AI/tuikbrain/main/docker-comp
 TUIKBRAIN_PG_PASSWORD=pick_a_strong_password docker compose up -d
 ```
 
-*(Or run `docker compose up -d` inside a cloned repo; omit `TUIKBRAIN_PG_PASSWORD` to use the local default `tuikbrain`. `tuikbrain init` enables `vector` and `pg_trgm` automatically.)*
+*(Or run `docker compose up -d` inside a cloned repo, and omit `TUIKBRAIN_PG_PASSWORD` to use the local default `tuikbrain`. `tuikbrain init` enables `vector` and `pg_trgm` automatically.)*
 
 #### Option B: Native PostgreSQL (Ubuntu / Debian VPS)
 
@@ -220,11 +220,11 @@ tuikbrain search "pricing call"
 
 ### Step 4: Connect Your AI Client (ChatGPT, Claude, Cursor, Hermes, or Telegram)
 
-Tuik Brain works with web and mobile apps (**ChatGPT**, **Claude.ai**) over HTTPS OAuth, local desktop tools (**Claude Desktop**, **Cursor**, **ChatGPT Desktop**, **Hermes Agent**) over `stdio`, or 24/7 on **Telegram**:
+Tuik Brain works with web and mobile apps (**ChatGPT**, **Claude.ai**) over a secure web link, local desktop apps (**Claude Desktop**, **Cursor**, **ChatGPT Desktop**, **Hermes Agent**) directly on your computer, or 24/7 on **Telegram**:
 
-#### Option A: ChatGPT Web or Claude Web (1 command, built-in OAuth)
+#### Option A: ChatGPT Web or Claude Web (1 command, built-in sign-in)
 
-Run `tuikbrain serve` on your server — it exposes a private `/mcp` endpoint protected by built-in **OAuth 2.1 + PKCE** and prints an access passphrase:
+Run `tuikbrain serve` on your server. It opens a private `/mcp` link protected by your own sign-in passphrase:
 
 ```bash
 # Quick test with a temporary HTTPS URL (requires cloudflared: https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/):
@@ -239,7 +239,7 @@ Then connect it in **ChatGPT** or **Claude.ai**:
 1. **In ChatGPT:** open **chatgpt.com/plugins** (or **Settings → Apps &amp; Connectors**) → **+** → **Add custom MCP server**.
    *(In **Claude.ai**: open **Settings → Connectors → Add custom connector**.)*
 2. Paste the **Server URL** printed by `tuikbrain serve` (for example `https://....trycloudflare.com/mcp` or `https://brain.yourdomain.com/mcp`).
-3. Leave **Authentication** on **OAuth** with **Client ID / Secret blank** (Dynamic Client Registration is built in — or pass `--static-client` if a client asks for static credentials).
+3. Leave **Authentication** on **OAuth** with **Client ID / Secret blank** (automatic sign-in setup is built in, or pass `--static-client` if an app asks for fixed credentials).
 4. Click **Create / Connect**, enter your **Access Passphrase** on the **Authorize Tuik Brain** screen, and click **Approve Access**. Your connection refreshes automatically in the background (run `tuikbrain serve --reset-password` anytime to generate a new passphrase, pass `--show-secret` if running non-interactively and you want the passphrase printed, or set `TUIKBRAIN_MCP_PASSWORD` in `~/.tuikbrain/.env`).
 
 > **Tip:** `--tunnel` generates a temporary `trycloudflare.com` URL for testing that resets when stopped. For everyday use, point a domain (via Caddy/Nginx) or Tailscale Funnel at `http://127.0.0.1:8788` and run `tuikbrain serve --public-url https://your-host`.
@@ -255,7 +255,7 @@ hermes plugins enable tuikbrain
 
 *(See [`hermes-plugin/README.md`](https://github.com/Tuik-AI/tuikbrain/blob/main/hermes-plugin/README.md) for local and remote Hermes setup details.)*
 
-For **Claude Desktop**, **Cursor**, **ChatGPT Desktop**, or manual Hermes setup, point your client's MCP configuration to `tuikbrain mcp` to expose all 38 `brain_*` tools over `stdio`:
+For **Claude Desktop**, **Cursor**, **ChatGPT Desktop**, or manual Hermes setup, point your app's MCP settings to `tuikbrain mcp` to give it access to all 38 brain tools:
 
 ```json
 {

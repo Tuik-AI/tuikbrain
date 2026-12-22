@@ -1,7 +1,7 @@
 # Tuik Brain for Hermes Agent
 
-**A fast, multimodal second brain with zero headaches.**
-Your notes, emails, calls, voice memos, photos, and follow-ups in one private place you actually own — plugged straight into Hermes Agent.
+**A new brain, with zero headaches.**
+Your notes, emails, calls, voice memos, photos, and follow-ups in one private place you actually own, plugged straight into Hermes Agent.
 
 Did you ever try setting up an AI "second brain" and realize ten minutes later that you were spending more time babysitting developer settings and separate API bills than actually taking notes? We built **Tuik Brain** at [tuik.ai](https://tuik.ai) to keep what works without the setup tax.
 
@@ -12,7 +12,7 @@ Your notes stay as plain Markdown files in a folder you own (you can open them i
 ## Why Use Tuik Brain
 
 - **2 to 3 keys instead of ten:** [OpenRouter](https://openrouter.ai/settings/keys) handles chat, smart search, image reading, voice transcription, and reranking under one key. [Composio](https://app.composio.dev) handles app connections, and [treg.to](https://treg.to) is optional for deep contact research.
-- **1-click app connections with multiple accounts:** Link work Gmail, personal Gmail, Outlook, Google Calendar, Google Drive, Notion, Slack, HubSpot, ClickUp, Granola, and Fireflies from clickable sign-in links — no manual Google Cloud setup.
+- **1-click app connections with multiple accounts:** Link work Gmail, personal Gmail, Outlook, Google Calendar, Google Drive, Notion, Slack, HubSpot, ClickUp, Granola, and Fireflies from clickable sign-in links, with no manual Google Cloud setup.
 - **Organize it in plain English:** Start with 8 clean folders (**People, Companies, Meetings, Projects, Ideas, Research, Notes, Media**) and add, remove, or adjust categories anytime just by asking Hermes.
 - **Voice notes and screenshots work out of the box:** Drop a voice memo, whiteboard photo, or screenshot and search inside them later alongside your regular notes.
 - **Mistakes are reversible:** Every edit saves a snapshot first, so one request puts your last change right back or restores a deleted note from trash.
@@ -27,7 +27,7 @@ Once enabled, just chat naturally with Hermes:
 - **Save anything quickly:** Tell Hermes to remember a note, person, company, project, meeting, idea, or research topic, and it files it cleanly as a plain Markdown file in `~/brain`.
 - **Small edits without rewrites:** Ask it to update one line or add bullets under a specific heading without scrambling the rest of your note.
 - **Automatic undo & trash:** Every edit saves a snapshot beforehand. Ask Hermes to undo your last save, edit, archive, or follow-up update, or restore older versions and deleted files from trash anytime.
-- **Custom categories in plain English:** Ask Hermes to add your own folders — like *Deals*, *Clients*, *Candidates*, or *Podcasts* — whenever your workflow changes.
+- **Custom categories in plain English:** Ask Hermes to add your own folders (like *Deals*, *Clients*, *Candidates*, or *Podcasts*) whenever your workflow changes.
 
 ### Smart search + exact lookup
 - **Search by meaning:** Ask *"that pricing call where we talked about enterprise tiers"* and Tuik Brain pulls together notes, emails, meeting recaps, and screenshots that match the idea.
@@ -49,7 +49,7 @@ Once enabled, just chat naturally with Hermes:
 ### 10 connected apps, 1-click sign-in & approval-gated actions
 Connect **Gmail, Google Calendar, Outlook (Microsoft 365), Google Drive, Notion, Slack, HubSpot, ClickUp, Granola, and Fireflies** using [Composio](https://app.composio.dev). You can link multiple accounts for the same app (like `work` and `personal`), check sync health anytime, or disconnect an account in one request.
 
-- **Take action across your apps — only after you approve:** Send, draft, or reply to emails (Gmail & Outlook), schedule or update calendar events, update HubSpot contacts/companies/deals/notes, manage ClickUp tasks, post to Slack, edit Notion pages, and create or share Google Drive files. Every write action shows you a full preview first and waits for your explicit approval before anything is sent or modified.
+- **Take action across your apps only after you approve:** Send, draft, or reply to emails (Gmail & Outlook), schedule or update calendar events, update HubSpot contacts/companies/deals/notes, manage ClickUp tasks, post to Slack, edit Notion pages, and create or share Google Drive files. Every write action shows you a full preview first and waits for your explicit approval before anything is sent or modified.
 
 ---
 
@@ -65,7 +65,7 @@ Connect **Gmail, Google Calendar, Outlook (Microsoft 365), Google Drive, Notion,
 
 Even if you're not a developer, you only have to run these commands once on macOS, Windows, or Linux.
 
-### Step 1: Start your local database (Docker — 1 command)
+### Step 1: Start your local database (Docker, 1 command)
 
 Runs a private PostgreSQL + `pgvector` database strictly on your own machine (`127.0.0.1:5432`):
 
@@ -107,7 +107,7 @@ hermes plugins install tuikbrain
 hermes plugins enable tuikbrain
 ```
 
-That's it — Hermes now has all 38 `brain_*` tools plus a built-in workflow guide that teaches it how to search, capture, edit safely, and wait for your approval before touching external apps.
+That's it! Hermes now has all 38 brain tools plus a built-in guide that teaches it how to search, capture, edit safely, and wait for your approval before touching external apps.
 
 *(Make sure `tuikbrain` is on your `PATH`, usually `~/.local/bin`. If a desktop app does not inherit `~/.local/bin`, point `mcp_servers.tuikbrain.command` in `~/.hermes/config.yaml` to the full output of `which tuikbrain`.)*
 
@@ -124,16 +124,16 @@ hermes mcp add tuikbrain --url https://brain.yourdomain.com/mcp --auth oauth
 hermes mcp login tuikbrain
 ```
 
-*(Your explicit `config.yaml` entry replaces the local stdio command while keeping this package's `tuikbrain` skill and `trust: untrusted` safety gate.)*
+*(Your explicit `config.yaml` entry replaces the local command while keeping this package's `tuikbrain` skill and `trust: untrusted` safety gate.)*
 
-- **Want a free 24/7 Telegram assistant too?** Grab the pre-wired Telegram setup (with morning recaps, pre-meeting briefs, and one-tap commands) for free from the [tuik AI agent catalog](https://tuik.ai/agent-catalog), or see the [main README](https://github.com/Tuik-AI/tuikbrain#readme) for VPS hosting details and automatic background schedules.
+- **Want a free 24/7 Telegram assistant too?** Grab the pre-wired Telegram setup (with morning recaps, pre-meeting briefs, and one-tap commands) for free from the [tuik Second Brain Agent](https://tuik.ai/agents/second-brain-agent) page, or see the [main README](https://github.com/Tuik-AI/tuikbrain#readme) for VPS hosting details and automatic background schedules.
 
 ---
 
 ## Security & Disclosure Notes
 
 - **Configuration-only plugin:** This Hermes package (`plugin.json` + `mcp.json` + `skills/tuikbrain/SKILL.md`) installs zero Python code into Hermes's environment.
-- **Local process:** Runs the `tuikbrain mcp` server installed separately on your machine (outside Hermes's venv) under your user account. Forwarded env vars (`TUIKBRAIN_HOME`, `TUIKBRAIN_VAULT`, `TUIKBRAIN_DB_URL`, `OPENROUTER_API_KEY`, `COMPOSIO_API_KEY`, `TREG_TOKEN`) are optional pass-throughs; unset variables are omitted and `tuikbrain` reads `~/.tuikbrain/.env` directly.
+- **Local process:** Runs the `tuikbrain mcp` server installed separately on your machine (outside Hermes's venv) under your user account. Forwarded env vars (`TUIKBRAIN_HOME`, `TUIKBRAIN_VAULT`, `TUIKBRAIN_DB_URL`, `OPENROUTER_API_KEY`, `COMPOSIO_API_KEY`, `TREG_TOKEN`) are optional pass-throughs. Unset variables are omitted and `tuikbrain` reads `~/.tuikbrain/.env` directly.
 - **Your files and database:** Reads and writes plain Markdown and media files in your vault (`~/brain` by default), config/state in `~/.tuikbrain/`, and indexed search/graph rows in your configured PostgreSQL database.
 - **External API calls:** `tuikbrain` calls OpenRouter (for embeddings, query synthesis, vision captioning, reranking, and voice transcription), optional Composio (for syncing and acting across your connected apps), and optional `treg.to` (only on explicit contact lookup/enrichment, capped at `$0.25` per lookup by default).
 - **Mandatory approval gates:** This package marks the `tuikbrain` MCP server `trust: untrusted`, so Hermes prompts for approval before calls (and fails closed in cron/unattended runs). In addition, all external app write tools (`brain_*_action`) enforce Tuik Brain's own two-step preview + one-shot token confirmation (`brain_approve_action`).
