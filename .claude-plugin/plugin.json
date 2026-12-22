@@ -1,6 +1,6 @@
 {
   "name": "tuikbrain",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Self-hosted multimodal second brain over MCP: plain Markdown notes, pgvector hybrid search, voice and image capture, follow-ups, and 10 Composio app connectors.",
   "author": {
     "name": "Tuik AI",

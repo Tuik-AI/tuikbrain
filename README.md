@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/Tuik-AI/tuikbrain/main/assets/banner.png" alt="Tuik Brain vs GBrain: A fast and multimodal second brain with zero headaches" width="100%" />
+  <img src="https://raw.githubusercontent.com/Tuik-AI/tuikbrain/main/assets/banner.png" alt="Tuik Brain: A new brain, with zero headaches." width="100%" />
 </p>
 
 <h1 align="center">🧠 Tuik Brain</h1>
