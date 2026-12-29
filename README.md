@@ -117,7 +117,7 @@ Tuik Brain supports **8 quiet background jobs** (pre-wired automatically in the 
 
 ## 🤖 Free Telegram Agent (Optional)
 
-If you want a private AI assistant running 24/7 on Telegram connected to your brain, you can get it set up **for free** through the [**tuik Second Brain Agent**](https://tuik.ai/agents/second-brain-agent) page. You keep full ownership of your server and API keys, with zero per-seat or subscription fee from tuik.
+If you want a private AI assistant running 24/7 on Telegram connected to your brain, you can get it set up **for free** through the [**tuik Second Brain Agent**](https://tuik.ai/agents/second-brain-agent) page or install it directly from the [**Tuik Agents Catalog**](https://github.com/Tuik-AI/tuik-agents-catalog). You keep full ownership of your server and API keys, with zero per-seat or subscription fee from tuik.
 
 If you're using that optional Telegram setup, you also get one-tap shortcuts:
 
@@ -270,7 +270,7 @@ For **Claude Desktop**, **Cursor**, **ChatGPT Desktop**, or manual Hermes setup,
 
 #### Option C: Free Telegram Agent
 
-Want an always-on agent running on Telegram connected to your brain without setting it up yourself? Grab it for free from the [**tuik Second Brain Agent**](https://tuik.ai/agents/second-brain-agent) page.
+Want an always-on agent running on Telegram connected to your brain without setting it up yourself? Grab it for free from the [**tuik Second Brain Agent**](https://tuik.ai/agents/second-brain-agent) page, or explore all free Telegram and Slack agents in the [**Tuik Agents Catalog**](https://github.com/Tuik-AI/tuik-agents-catalog).
 
 ---
 
