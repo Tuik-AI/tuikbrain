@@ -406,7 +406,7 @@ def _format_digest_markdown(
             cat = item["category"].replace("_", " ").title()
             lines.append(f"• *{item['title']}* ({cat})")
         if len(recent_pages) > 8:
-            lines.append(f"• _…and {len(recent_pages) - 8} more_")
+            lines.append(f"• ...and {len(recent_pages) - 8} more")
     else:
         lines.append("\n📥 *Added or Updated:* Nothing new synced in this window.")
 
@@ -429,7 +429,7 @@ def _format_digest_markdown(
             suffix = f" ({', '.join(meta_parts)})" if meta_parts else ""
             lines.append(f"• {lp['title']}{suffix}")
     else:
-        lines.append("\n✅ *Open Follow-Ups:* All caught up — no open follow-ups.")
+        lines.append("\n✅ *Open Follow-Ups:* All caught up, no open follow-ups.")
 
     if connected_names:
         lines.append(
@@ -438,8 +438,8 @@ def _format_digest_markdown(
         )
     else:
         lines.append(
-            f"\n🔗 *Connected Sources:* None yet ({total_pages} items saved) — "
-            "use /connect anytime to link Granola, Notion, Fireflies, or Google."
+            f"\n🔗 *Connected Sources:* None yet ({total_pages} items saved). "
+            "Use /connect anytime to link Granola, Notion, Fireflies, or Google."
         )
     return "\n".join(lines)
 

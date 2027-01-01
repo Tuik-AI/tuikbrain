@@ -189,7 +189,7 @@ def _person_disambiguating_anchor(
         return True, "email_with_context"
     return (
         False,
-        f"Skipped external lookup for '{title}' to avoid matching the wrong person — "
+        f"Skipped external lookup for '{title}' to avoid matching the wrong person. "
         "add a company name, work email, or LinkedIn/X link to enrich.",
     )
 
@@ -208,7 +208,7 @@ def _company_disambiguating_anchor(
         return True, "distinctive_company_name"
     return (
         False,
-        f"Skipped external lookup for '{title}' to avoid matching the wrong company — "
+        f"Skipped external lookup for '{title}' to avoid matching the wrong company. "
         "add a website domain or LinkedIn URL to enrich.",
     )
 
@@ -1157,7 +1157,7 @@ def _classify_enrichment_readiness(
         if identities.get("linkedin_url") or identities.get("x_handle"):
             return (
                 "ready_social_posts",
-                "Has LinkedIn/X handle — ready to pull recent posts, bio, and full background right now.",
+                "Has LinkedIn/X handle: ready to pull recent posts, bio, and full background right now.",
             )
         if anchor_ok:
             via = "work email" if anchor_kind == "corporate_email" else "name + company"
@@ -1167,14 +1167,14 @@ def _classify_enrichment_readiness(
             )
         return (
             "needs_hint",
-            "Missing a company, work email, or LinkedIn link — "
-            "share one hint first so I don't match the wrong person.",
+            "Missing a company, work email, or LinkedIn link. "
+            "Share one hint first so I don't match the wrong person.",
         )
 
     if identities.get("linkedin_url") or identities.get("domain") or identities.get("website"):
         return (
             "ready_waterfall",
-            "Has website/LinkedIn — ready to pull company profile, positioning, and recent news.",
+            "Has website/LinkedIn: ready to pull company profile, positioning, and recent news.",
         )
     if anchor_ok:
         return (
@@ -1286,9 +1286,9 @@ def format_enrichment_candidates_markdown(data: dict[str, Any]) -> str:
     if not candidates:
         return (
             "🔎 *Contacts & Companies Worth Enriching*\n\n"
-            "I checked your Tuik Brain — there are no new contacts or companies needing enrichment right now.\n\n"
+            "I checked your Tuik Brain: there are no new contacts or companies needing enrichment right now.\n\n"
             "Whenever you want me to look up someone (even if they aren't saved in your brain yet), "
-            "just ask — e.g. \"Find the LinkedIn of Garry Tan at Y Combinator\"."
+            "just ask (e.g. \"Find the LinkedIn of Garry Tan at Y Combinator\")."
         )
 
     ready = [c for c in candidates if c.get("readiness") != "needs_hint"]
