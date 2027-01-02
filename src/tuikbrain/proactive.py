@@ -1007,19 +1007,12 @@ def _fetch_slipping_items(
             """,
             (max(7, cold_days), max(7, cold_days)),
         ).fetchall()
-    from tuikbrain.contact_filter import classify_contact_noise
+    from tuikbrain.enrich import classify_page_rows_with_context
 
+    verdicts = classify_page_rows_with_context(cfg, list(cold_threads))
     clean_cold: list[dict[str, Any]] = []
     for row in cold_threads:
-        fm = row.get("frontmatter") or {}
-        is_noise, _, _ = classify_contact_noise(
-            name=str(row.get("title") or ""),
-            email=str(fm.get("email") or ""),
-            company=str(fm.get("company") or ""),
-            page_type=str(row.get("page_type") or "person"),
-            source=str(fm.get("source") or ""),
-            frontmatter=fm,
-        )
+        is_noise, _, _ = verdicts.get(str(row.get("slug") or ""), (False, "human", ""))
         if not is_noise:
             clean_cold.append(row)
         if len(clean_cold) >= 6:
@@ -1371,24 +1364,20 @@ def run_weekly_review(
         cat = str(p["page_type"])
         by_cat[cat] = by_cat.get(cat, 0) + 1
 
-    from tuikbrain.contact_filter import classify_contact_noise
+    from tuikbrain.enrich import classify_page_rows_with_context
 
     duplicates = find_duplicate_candidates([dict(r) for r in all_entities])
-    unresearched_contacts = 0
-    for r in all_entities:
-        if r["page_type"] not in ("person", "company") or r.get("last_enriched_at") is not None:
-            continue
-        fm = r.get("frontmatter") or {}
-        is_noise, _, _ = classify_contact_noise(
-            name=str(r.get("title") or ""),
-            email=str(fm.get("email") or ""),
-            company=str(fm.get("company") or ""),
-            page_type=str(r.get("page_type") or "person"),
-            source=str(fm.get("source") or ""),
-            frontmatter=fm,
-        )
-        if not is_noise:
-            unresearched_contacts += 1
+    unresearched_rows = [
+        r
+        for r in all_entities
+        if r["page_type"] in ("person", "company") and r.get("last_enriched_at") is None
+    ]
+    verdicts = classify_page_rows_with_context(cfg, unresearched_rows)
+    unresearched_contacts = sum(
+        1
+        for r in unresearched_rows
+        if not verdicts.get(str(r.get("slug") or ""), (False, "human", ""))[0]
+    )
     conn_health = check_connection_health(
         cfg,
         alert_only=False,

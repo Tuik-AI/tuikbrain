@@ -15,10 +15,11 @@ from tuikbrain.ai import OpenRouterClient
 from tuikbrain.billing import TREG_TOPUP_URL, credits_message, is_credits_error
 from tuikbrain.config import BrainConfig
 from tuikbrain.contact_filter import (
-    classify_contact_noise,
+    build_email_snippet,
+    classify_contacts_batch,
     extract_registrable_company,
     extract_registrable_domain,
-    is_broadcast_body_or_subject,
+    is_stale_company_label,
 )
 from tuikbrain.db import ensure_timeline_table, get_conn
 from tuikbrain.indexer import parse_markdown, serialize_markdown, slugify, sync_single_file
@@ -1228,22 +1229,25 @@ def _collect_self_emails_for_filter(conn: Any) -> set[str]:
     return own
 
 
-def _load_email_broadcast_signals(conn: Any, emails: set[str]) -> tuple[set[str], set[str]]:
-    """Inspect ingested email notes for a batch of sender emails.
+def _load_contact_context_map(
+    conn: Any, emails: set[str]
+) -> tuple[set[str], dict[str, list[dict[str, str]]], set[str]]:
+    """Collect real message & meeting context for a batch of contact emails.
 
-    Returns (human_email_senders, broadcast_only_senders):
-    - human_email_senders: emails that also appear in meetings or non-broadcast 1:1 emails
-    - broadcast_only_senders: emails whose ONLY email notes look like newsletters/sponsors/automated blasts
+    Returns ``(human_engaged, context_by_email, automated_only)``:
+    - ``human_engaged``: emails that appear in meetings / calendar / CRM notes
+    - ``context_by_email``: up to 2 recent email excerpts ``{type, source, subject, head, tail}``
+    - ``automated_only``: emails whose ONLY ingested email notes were already flagged ``automated_email=True``
     """
     if not emails:
-        return set(), set()
+        return set(), {}, set()
     human_engaged: set[str] = set()
-    sender_stats: dict[str, list[bool]] = {}
+    context_by_email: dict[str, list[dict[str, str]]] = {}
+    auto_flags: dict[str, list[bool]] = {}
     try:
-        # Check meetings/voice/manual mentions for any of these emails
         mrows = conn.execute(
             """
-            SELECT page_type, frontmatter, LEFT(content, 5000) AS snippet
+            SELECT title, page_type, frontmatter, content
             FROM pages
             WHERE deleted_at IS NULL
               AND (
@@ -1258,9 +1262,9 @@ def _load_email_broadcast_signals(conn: Any, emails: set[str]) -> tuple[set[str]
             fm = r.get("frontmatter") or {}
             ptype = str(r.get("page_type") or "")
             src = str(fm.get("source") or "").lower()
-            snippet = str(r.get("snippet") or "")
+            content = str(r.get("content") or "")
             if ptype == "meeting" or src in {"granola", "fireflies", "googlecalendar"}:
-                low_blob = f"{json.dumps(fm, default=str)} {snippet}".lower()
+                low_blob = f"{json.dumps(fm, default=str)} {content[:3000]}".lower()
                 for em in emails:
                     if em in low_blob:
                         human_engaged.add(em)
@@ -1271,31 +1275,36 @@ def _load_email_broadcast_signals(conn: Any, emails: set[str]) -> tuple[set[str]
             matched = [em for em in emails if em in from_hdr]
             if not matched:
                 continue
-            if fm.get("automated_email"):
-                is_bcast = True
-            else:
-                subj = str(fm.get("title") or "")
-                is_bcast, _ = is_broadcast_body_or_subject(subject=subj, body=snippet)
+            is_auto = bool(fm.get("automated_email"))
+            subj = str(r.get("title") or fm.get("title") or "")[:140]
+            head, tail = build_email_snippet(content)
+            ctx_entry = {
+                "type": "email",
+                "source": src or "gmail",
+                "subject": subj,
+                "head": head,
+                "tail": tail,
+            }
             for em in matched:
-                sender_stats.setdefault(em, []).append(is_bcast)
+                auto_flags.setdefault(em, []).append(is_auto)
+                bucket = context_by_email.setdefault(em, [])
+                if len(bucket) < 2:
+                    bucket.append(ctx_entry)
     except Exception:
-        return set(), set()
+        return set(), {}, set()
 
-    broadcast_only = {
+    automated_only = {
         em
-        for em, flags in sender_stats.items()
+        for em, flags in auto_flags.items()
         if flags and all(flags) and em not in human_engaged
     }
-    return human_engaged, broadcast_only
+    return human_engaged, context_by_email, automated_only
 
 
 def _fix_stale_subdomain_company(fm: dict[str, Any], email: str) -> None:
-    """Repair legacy person stubs where company was mistakenly inferred as 'Mail', 'Updates', 'Outlook', etc."""
-    comp = str(fm.get("company") or "").strip().lower()
-    if comp in {
-        "mail", "email", "updates", "newsletter", "notifications", "marketing", "team", "partners", "promo",
-        "outlook", "gmail", "googlemail", "hotmail", "yahoo", "icloud", "live", "proton", "protonmail",
-    } and email:
+    """Repair legacy person stubs where company was mistakenly inferred from a mail subdomain or webmail host."""
+    comp = str(fm.get("company") or "").strip()
+    if comp and email and is_stale_company_label(comp, email):
         better = extract_registrable_company(email)
         if better:
             fm["company"] = better
@@ -1303,43 +1312,88 @@ def _fix_stale_subdomain_company(fm: dict[str, Any], email: str) -> None:
             fm.pop("company", None)
 
 
-def _evaluate_contact_noise(
-    row: dict[str, Any],
+def _classify_contact_rows(
+    cfg: BrainConfig,
+    rows: list[dict[str, Any]],
     *,
     self_emails: set[str],
     human_engaged: set[str],
-    broadcast_only: set[str],
-) -> tuple[bool, str, str]:
-    fm = dict(row.get("frontmatter") or {})
-    ptype = str(row.get("page_type") or "person")
-    title = str(row.get("title") or "")
-    email = str(fm.get("email") or "").strip().lower()
-    src = str(fm.get("source") or "").strip().lower()
-    has_eng = bool(email and email in human_engaged)
+    context_by_email: dict[str, list[dict[str, str]]],
+    automated_only: set[str],
+) -> dict[str, tuple[bool, str, str]]:
+    """Run batched context-aware contact classification over a list of page rows."""
+    verdicts: dict[str, tuple[bool, str, str]] = {}
+    batch_items: list[dict[str, Any]] = []
 
-    is_noise, cat, reason = classify_contact_noise(
-        name=title,
-        email=email,
-        company=str(fm.get("company") or ""),
-        page_type=ptype,
-        source=src,
-        frontmatter=fm,
+    for row in rows:
+        slug = str(row["slug"])
+        fm = dict(row.get("frontmatter") or {})
+        ptype = str(row.get("page_type") or "person")
+        title = str(row.get("title") or "")
+        email = str(fm.get("email") or "").strip().lower()
+        src = str(fm.get("source") or "").strip().lower()
+        has_eng = bool(email and email in human_engaged)
+
+        if ptype == "person" and email and email in automated_only and src in {"gmail", "outlook", ""}:
+            verdicts[slug] = (True, "automated_or_bot", "only seen in automated/promotional emails")
+            continue
+
+        ctx = list(context_by_email.get(email) or [])
+        if not ctx and row.get("content"):
+            head, tail = build_email_snippet(str(row.get("content") or ""), head_chars=280, tail_chars=160)
+            if head:
+                ctx.append({"type": ptype, "source": src or "vault", "head": head, "tail": tail})
+
+        batch_items.append(
+            {
+                "key": slug,
+                "name": title,
+                "email": email,
+                "company": str(fm.get("company") or ""),
+                "page_type": ptype,
+                "source": src,
+                "frontmatter": fm,
+                "has_human_engagement": has_eng,
+                "recent_context": ctx,
+            }
+        )
+
+    if batch_items:
+        verdicts.update(classify_contacts_batch(cfg, batch_items, self_emails=self_emails))
+    return verdicts
+
+
+def classify_page_rows_with_context(
+    cfg: BrainConfig,
+    rows: list[dict[str, Any]],
+) -> dict[str, tuple[bool, str, str]]:
+    """Classify arbitrary person/company page rows using live DB email/meeting context and shared cache."""
+    if not rows:
+        return {}
+    with get_conn(cfg) as conn:
+        self_emails = _collect_self_emails_for_filter(conn)
+        emails = {
+            str((r.get("frontmatter") or {}).get("email") or "").strip().lower()
+            for r in rows
+            if (r.get("frontmatter") or {}).get("email")
+        }
+        human_engaged, context_by_email, automated_only = _load_contact_context_map(conn, emails)
+    return _classify_contact_rows(
+        cfg,
+        rows,
         self_emails=self_emails,
-        has_human_engagement=has_eng,
+        human_engaged=human_engaged,
+        context_by_email=context_by_email,
+        automated_only=automated_only,
     )
-    if is_noise:
-        return True, cat, reason
-    if ptype == "person" and email and email in broadcast_only and src in {"gmail", "outlook", ""}:
-        return True, "newsletter", "only seen in automated newsletter/sponsor/marketing emails"
-    return False, "human", "ok"
 
 
 def find_noisy_contacts(cfg: BrainConfig, *, limit: int = 200) -> list[dict[str, Any]]:
-    """Return existing person/company pages that look like newsletters, sponsors, ads, automated senders, or self."""
+    """Return existing person/company pages classified as newsletters, sponsors, ads, automated senders, or self."""
     with get_conn(cfg) as conn:
         rows = conn.execute(
             """
-            SELECT slug, title, page_type, frontmatter, updated_at
+            SELECT slug, title, page_type, frontmatter, LEFT(content, 500) AS content, updated_at
             FROM pages
             WHERE deleted_at IS NULL
               AND page_type IN ('person', 'company')
@@ -1354,18 +1408,25 @@ def find_noisy_contacts(cfg: BrainConfig, *, limit: int = 200) -> list[dict[str,
             for r in rows
             if (r.get("frontmatter") or {}).get("email")
         }
-        human_engaged, broadcast_only = _load_email_broadcast_signals(conn, emails)
+        human_engaged, context_by_email, automated_only = _load_contact_context_map(conn, emails)
 
+    verdicts = _classify_contact_rows(
+        cfg,
+        rows,
+        self_emails=self_emails,
+        human_engaged=human_engaged,
+        context_by_email=context_by_email,
+        automated_only=automated_only,
+    )
     noisy: list[dict[str, Any]] = []
     for row in rows:
-        is_noise, cat, reason = _evaluate_contact_noise(
-            row, self_emails=self_emails, human_engaged=human_engaged, broadcast_only=broadcast_only
-        )
+        slug = str(row["slug"])
+        is_noise, cat, reason = verdicts.get(slug, (False, "human", ""))
         if is_noise:
             fm = row.get("frontmatter") or {}
             noisy.append(
                 {
-                    "slug": str(row["slug"]),
+                    "slug": slug,
                     "title": str(row["title"]),
                     "email": str(fm.get("email") or ""),
                     "category": cat,
@@ -1457,7 +1518,7 @@ def suggest_enrichment_candidates(
             for r in rows
             if (r.get("frontmatter") or {}).get("email")
         }
-        human_engaged, broadcast_only = _load_email_broadcast_signals(conn, emails)
+        human_engaged, context_by_email, automated_only = _load_contact_context_map(conn, emails)
 
     _free_comp_names = {"gmail", "googlemail", "yahoo", "hotmail", "outlook", "live", "icloud", "me", "proton", "protonmail", "aol"}
     works_at_map = {
@@ -1467,12 +1528,19 @@ def suggest_enrichment_candidates(
         and comp_title.lower() not in _free_comp_names
     }
 
+    verdicts = _classify_contact_rows(
+        cfg,
+        rows,
+        self_emails=self_emails,
+        human_engaged=human_engaged,
+        context_by_email=context_by_email,
+        automated_only=automated_only,
+    )
+
     candidates: list[dict[str, Any]] = []
     filtered_noise_count = 0
     for row in rows:
-        is_noise, _cat, _reason = _evaluate_contact_noise(
-            row, self_emails=self_emails, human_engaged=human_engaged, broadcast_only=broadcast_only
-        )
+        is_noise, _cat, _reason = verdicts.get(str(row["slug"]), (False, "human", ""))
         if is_noise:
             filtered_noise_count += 1
             continue
@@ -1698,7 +1766,7 @@ def enrich_stale(cfg: BrainConfig, *, limit: int | None = None) -> list[dict[str
     with get_conn(cfg) as conn:
         rows = conn.execute(
             """
-            SELECT slug, title, page_type, frontmatter
+            SELECT slug, title, page_type, frontmatter, LEFT(content, 500) AS content
             FROM pages
             WHERE deleted_at IS NULL
               AND page_type IN ('person', 'company')
@@ -1717,13 +1785,19 @@ def enrich_stale(cfg: BrainConfig, *, limit: int | None = None) -> list[dict[str
             for r in rows
             if (r.get("frontmatter") or {}).get("email")
         }
-        human_engaged, broadcast_only = _load_email_broadcast_signals(conn, emails)
+        human_engaged, context_by_email, automated_only = _load_contact_context_map(conn, emails)
 
+    verdicts = _classify_contact_rows(
+        cfg,
+        rows,
+        self_emails=self_emails,
+        human_engaged=human_engaged,
+        context_by_email=context_by_email,
+        automated_only=automated_only,
+    )
     results: list[dict[str, Any]] = []
     for row in rows:
-        is_noise, _cat, _reason = _evaluate_contact_noise(
-            row, self_emails=self_emails, human_engaged=human_engaged, broadcast_only=broadcast_only
-        )
+        is_noise, _cat, _reason = verdicts.get(str(row["slug"]), (False, "human", ""))
         if is_noise:
             continue
         try:

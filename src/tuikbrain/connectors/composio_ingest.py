@@ -1200,6 +1200,7 @@ def _write_gmail_message_note(
         sender_name=sender_name,
         sender_email=sender_email,
         self_emails=self_emails,
+        cfg=cfg,
     )
     stem = slugify(f"email-{subject[:48]}-{mid[:8]}")
     fm: dict[str, Any] = {
@@ -1710,6 +1711,7 @@ def _write_outlook_message_note(
         sender_name=sender_name,
         sender_email=sender_email,
         self_emails=self_emails,
+        cfg=cfg,
     )
     fm: dict[str, Any] = {
         "type": "note",

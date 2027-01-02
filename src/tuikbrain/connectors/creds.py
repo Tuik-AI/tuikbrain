@@ -767,6 +767,7 @@ def _resolve_attendee_stub_target(
     state: _IngestSessionState,
     known_emails: set[str],
     source: str = "calendar",
+    cfg: BrainConfig | None = None,
 ) -> tuple[str, str, str] | None:
     email = str(att.get("email") or "").strip().lower()
     name = str(att.get("name") or "").strip()
@@ -774,6 +775,8 @@ def _resolve_attendee_stub_target(
         return None
     if email and (email in state.suppressed_emails or email in known_emails):
         return None
+    # Gmail/Outlook callers already ran full-body context classification in is_automated_email_message;
+    # still run deterministic + cached contact_filter check for all other sources (or direct calls).
     is_noise, _cat, _reason = classify_contact_noise(
         name=name,
         email=email,
@@ -781,6 +784,7 @@ def _resolve_attendee_stub_target(
         page_type="person",
         source=source,
         self_emails=own,
+        cfg=cfg,
     )
     if is_noise:
         return None
@@ -844,6 +848,7 @@ def ensure_attendee_person_stubs(
             state=state,
             known_emails=known_emails,
             source=source,
+            cfg=cfg,
         )
         if resolved is None:
             continue
