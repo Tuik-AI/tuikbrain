@@ -752,15 +752,11 @@ _SKIP_EMAIL_SUBSTRINGS = (
 )
 
 
+from tuikbrain.contact_filter import classify_contact_noise, extract_registrable_company
+
+
 def infer_company_from_email(email: str) -> str | None:
-    if "@" not in email:
-        return None
-    domain = email.split("@", 1)[1].strip().lower()
-    if not domain or domain in _FREE_EMAIL_DOMAINS or any(s in domain for s in _SKIP_EMAIL_SUBSTRINGS):
-        return None
-    root = domain.split(".")[0]
-    root = re.sub(r"[-_]+", " ", root).strip()
-    return root.title() if len(root) >= 2 else None
+    return extract_registrable_company(email)
 
 
 def _resolve_attendee_stub_target(
@@ -770,12 +766,23 @@ def _resolve_attendee_stub_target(
     own: set[str],
     state: _IngestSessionState,
     known_emails: set[str],
+    source: str = "calendar",
 ) -> tuple[str, str, str] | None:
     email = str(att.get("email") or "").strip().lower()
     name = str(att.get("name") or "").strip()
     if email and (email in own or any(skip in email for skip in _SKIP_EMAIL_SUBSTRINGS)):
         return None
     if email and (email in state.suppressed_emails or email in known_emails):
+        return None
+    is_noise, _cat, _reason = classify_contact_noise(
+        name=name,
+        email=email,
+        company=str(att.get("company") or ""),
+        page_type="person",
+        source=source,
+        self_emails=own,
+    )
+    if is_noise:
         return None
     if not name and email:
         local = email.split("@", 1)[0]
@@ -836,6 +843,7 @@ def ensure_attendee_person_stubs(
             own=own,
             state=state,
             known_emails=known_emails,
+            source=source,
         )
         if resolved is None:
             continue

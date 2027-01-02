@@ -806,7 +806,7 @@ def _format_connection_summary(
         has_paste_links = False
         for item in to_alert:
             if item.get("transient"):
-                lines.append(f"• *{item['provider']}* — {item['reason']}.")
+                lines.append(f"• **{item['provider']}**: {item['reason']}.")
             else:
                 needs_reconnect = True
                 url = str(item.get("reconnect_url") or "").strip()
@@ -984,7 +984,7 @@ def _fetch_slipping_items(
 
         cold_threads = conn.execute(
             """
-            SELECT p.slug, p.title, p.page_type, p.updated_at,
+            SELECT p.slug, p.title, p.page_type, p.frontmatter, p.updated_at,
                    COUNT(e.id) AS conn_count
             FROM pages p
             JOIN edges e ON (e.source_slug = p.slug OR e.target_slug = p.slug)
@@ -1001,13 +1001,30 @@ def _fetch_slipping_items(
                   WHERE p2.deleted_at IS NULL
                     AND p2.updated_at > NOW() - (%s * INTERVAL '1 day')
               )
-            GROUP BY p.id, p.slug, p.title, p.page_type, p.updated_at
+            GROUP BY p.id, p.slug, p.title, p.page_type, p.frontmatter, p.updated_at
             ORDER BY conn_count DESC, p.updated_at ASC
-            LIMIT 6
+            LIMIT 24
             """,
             (max(7, cold_days), max(7, cold_days)),
         ).fetchall()
-    return list(overdue_loops), list(waiting_loops), list(cold_threads)
+    from tuikbrain.contact_filter import classify_contact_noise
+
+    clean_cold: list[dict[str, Any]] = []
+    for row in cold_threads:
+        fm = row.get("frontmatter") or {}
+        is_noise, _, _ = classify_contact_noise(
+            name=str(row.get("title") or ""),
+            email=str(fm.get("email") or ""),
+            company=str(fm.get("company") or ""),
+            page_type=str(row.get("page_type") or "person"),
+            source=str(fm.get("source") or ""),
+            frontmatter=fm,
+        )
+        if not is_noise:
+            clean_cold.append(row)
+        if len(clean_cold) >= 6:
+            break
+    return list(overdue_loops), list(waiting_loops), clean_cold
 
 
 def _nudge_item_key(prefix: str, item: dict[str, Any], id_field: str) -> str:
@@ -1066,24 +1083,24 @@ def _format_slipping_nudges_markdown(
     waiting_days: int,
     cold_days: int,
 ) -> str:
-    lines = ["🤝 *Threads Worth a Quick Check-In*"]
+    lines = ["🤝 **Threads Worth a Quick Check-In**"]
     if overdue_loops:
-        lines.append(f"\n⏰ *Past-Due Follow-Ups ({len(overdue_loops)}):*")
+        lines.append(f"\n⏰ **Past-Due Follow-Ups ({len(overdue_loops)})**\n")
         for lp in overdue_loops:
             who = f" with {lp['counterparty']}" if lp.get("counterparty") else ""
-            lines.append(f"• {lp['title']}{who} (was due {lp['due_date']})")
+            lines.append(f"• **{lp['title']}**{who} (was due {lp['due_date']})")
 
     if waiting_loops:
-        lines.append(f"\n⏳ *Waiting on Others ({waiting_days}+ days):*")
+        lines.append(f"\n⏳ **Waiting on Others ({waiting_days}+ days)**\n")
         for wl in waiting_loops:
             who = f" ({wl['counterparty']})" if wl.get("counterparty") else ""
-            lines.append(f"• {wl['title']}{who}")
+            lines.append(f"• **{wl['title']}**{who}")
 
     if cold_threads:
-        lines.append(f"\n🧊 *Warm Contacts / Companies Quiet for {cold_days}+ Days:*")
+        lines.append(f"\n🧊 **Warm Contacts & Companies Quiet for {cold_days}+ Days**\n")
         for ct in cold_threads:
             cat = str(ct["page_type"]).replace("_", " ").title()
-            lines.append(f"• *{ct['title']}* ({cat})")
+            lines.append(f"• **{ct['title']}** ({cat})")
 
     lines.append("\nReply naturally to mark any follow-up done or draft a check-in.")
     return "\n".join(lines)
@@ -1321,15 +1338,15 @@ def _format_weekly_captured_lines(
     by_cat: dict[str, int],
 ) -> list[str]:
     if not week_pages:
-        return ["\n📈 *Captured This Week:* Quiet week — no new items added."]
+        return ["\n📈 **Captured This Week**\n\nQuiet week: no new items added."]
     cat_summary = ", ".join(
         f"{cnt} {cat.replace('_', ' ')}{'s' if cnt != 1 and not cat.endswith('s') else ''}"
         for cat, cnt in by_cat.items()
     )
-    lines = [f"\n📈 *Captured This Week ({len(week_pages)}):* {cat_summary}"]
+    lines = [f"\n📈 **Captured This Week ({len(week_pages)})**\n\n{cat_summary}"]
     meetings = [p["title"] for p in week_pages if p["page_type"] == "meeting"][:4]
     if meetings:
-        lines.append("• *Recent Meetings:* " + ", ".join(meetings))
+        lines.append("\n• **Recent Meetings:** " + ", ".join(meetings))
     return lines
 
 
@@ -1354,12 +1371,24 @@ def run_weekly_review(
         cat = str(p["page_type"])
         by_cat[cat] = by_cat.get(cat, 0) + 1
 
+    from tuikbrain.contact_filter import classify_contact_noise
+
     duplicates = find_duplicate_candidates([dict(r) for r in all_entities])
-    unresearched_contacts = sum(
-        1
-        for r in all_entities
-        if r["page_type"] in ("person", "company") and r.get("last_enriched_at") is None
-    )
+    unresearched_contacts = 0
+    for r in all_entities:
+        if r["page_type"] not in ("person", "company") or r.get("last_enriched_at") is not None:
+            continue
+        fm = r.get("frontmatter") or {}
+        is_noise, _, _ = classify_contact_noise(
+            name=str(r.get("title") or ""),
+            email=str(fm.get("email") or ""),
+            company=str(fm.get("company") or ""),
+            page_type=str(r.get("page_type") or "person"),
+            source=str(fm.get("source") or ""),
+            frontmatter=fm,
+        )
+        if not is_noise:
+            unresearched_contacts += 1
     conn_health = check_connection_health(
         cfg,
         alert_only=False,
@@ -1380,7 +1409,7 @@ def run_weekly_review(
     )
     lines.extend(_format_weekly_captured_lines(week_pages, by_cat))
     lines.append(
-        f"\n✅ *Follow-Ups:* *{done_this_week}* completed this week • *{open_total}* currently open"
+        f"\n✅ **Follow-Ups**\n\n**{done_this_week}** completed this week · **{open_total}** currently open"
     )
 
     hygiene_bullets = _build_weekly_hygiene_bullets(
@@ -1392,11 +1421,11 @@ def run_weekly_review(
         unlinked_notes=unlinked_notes,
         conn_health=conn_health,
     )
-    lines.append("\n🧹 *Brain Health & Tidy-Up:*")
+    lines.append("\n🧹 **Brain Health & Tidy-Up**\n")
     if hygiene_bullets:
         lines.extend(hygiene_bullets)
     else:
-        lines.append("• Everything looks clean — no duplicate contacts, stuck follow-ups, or broken app connections!")
+        lines.append("• Everything looks clean: no duplicate contacts, stuck follow-ups, or broken app connections!")
 
     return {
         "days": days,

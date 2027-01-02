@@ -397,28 +397,29 @@ def _format_digest_markdown(
     connected_names: list[str],
 ) -> str:
     period_label = "Last 24 Hours" if hours == 24 else f"Last {hours} Hours"
-    lines: list[str] = [f"🧠 *Your Tuik Brain Summary ({period_label})*"]
+    lines: list[str] = [f"🧠 **Your Tuik Brain Summary ({period_label})**"]
 
     if recent_pages:
         src_bits = ", ".join(f"{cnt} from {src}" for src, cnt in by_source.items())
-        lines.append(f"\n📥 *Added or Updated ({len(recent_pages)}):* {src_bits}")
+        lines.append(f"\n📥 **Added or Updated ({len(recent_pages)})**")
+        lines.append(f"Sources: {src_bits}\n")
         for item in recent_pages[:8]:
             cat = item["category"].replace("_", " ").title()
-            lines.append(f"• *{item['title']}* ({cat})")
+            lines.append(f"• **{item['title']}** ({cat})")
         if len(recent_pages) > 8:
             lines.append(f"• ...and {len(recent_pages) - 8} more")
     else:
-        lines.append("\n📥 *Added or Updated:* Nothing new synced in this window.")
+        lines.append("\n📥 **Added or Updated**\n\nNothing new synced in this window.")
 
     if enriched_pages:
         names = ", ".join(p["title"] for p in enriched_pages[:6])
-        lines.append(f"\n✨ *Background Research Updated ({len(enriched_pages)}):* {names}")
+        lines.append(f"\n✨ **Background Research Updated ({len(enriched_pages)})**\n\n{names}")
 
     if open_loops:
         urgent = [lp for lp in open_loops if lp["due_or_overdue"]]
-        header = f"✅ *Open Follow-Ups ({len(open_loops)}"
-        header += f", {len(urgent)} due now):*" if urgent else "):*"
-        lines.append(f"\n{header}")
+        header = f"✅ **Open Follow-Ups ({len(open_loops)}"
+        header += f", {len(urgent)} due now)**" if urgent else ")**"
+        lines.append(f"\n{header}\n")
         for lp in open_loops[:6]:
             meta_parts: list[str] = []
             if lp["counterparty"]:
@@ -427,18 +428,17 @@ def _format_digest_markdown(
                 flag = "⚠️ due " if lp["due_or_overdue"] else "due "
                 meta_parts.append(f"{flag}{lp['due_date']}")
             suffix = f" ({', '.join(meta_parts)})" if meta_parts else ""
-            lines.append(f"• {lp['title']}{suffix}")
+            lines.append(f"• **{lp['title']}**{suffix}")
     else:
-        lines.append("\n✅ *Open Follow-Ups:* All caught up, no open follow-ups.")
+        lines.append("\n✅ **Open Follow-Ups**\n\nAll caught up, no open follow-ups.")
 
     if connected_names:
         lines.append(
-            f"\n🔗 *Connected Sources:* {', '.join(connected_names)} • "
-            f"{total_pages} total items in your brain"
+            f"\n🔗 **Connected Sources**\n\n{', '.join(connected_names)} ({total_pages} total items in your brain)"
         )
     else:
         lines.append(
-            f"\n🔗 *Connected Sources:* None yet ({total_pages} items saved). "
+            f"\n🔗 **Connected Sources**\n\nNone yet ({total_pages} items saved). "
             "Use /connect anytime to link Granola, Notion, Fireflies, or Google."
         )
     return "\n".join(lines)

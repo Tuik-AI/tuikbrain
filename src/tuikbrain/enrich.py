@@ -14,6 +14,12 @@ import yaml
 from tuikbrain.ai import OpenRouterClient
 from tuikbrain.billing import TREG_TOPUP_URL, credits_message, is_credits_error
 from tuikbrain.config import BrainConfig
+from tuikbrain.contact_filter import (
+    classify_contact_noise,
+    extract_registrable_company,
+    extract_registrable_domain,
+    is_broadcast_body_or_subject,
+)
 from tuikbrain.db import ensure_timeline_table, get_conn
 from tuikbrain.indexer import parse_markdown, serialize_markdown, slugify, sync_single_file
 from tuikbrain.search import _safe_vault_path, snapshot_page_version
@@ -107,10 +113,10 @@ def _extract_x_handle_from_fm(fm: dict[str, Any]) -> str:
 def _infer_company_domain(fields: dict[str, Any]) -> str:
     comp_dom = str(fields.get("domain") or fields.get("website") or "").strip().lower()
     if comp_dom:
-        return re.sub(r"^https?://", "", comp_dom).split("/")[0].removeprefix("www.")
+        return extract_registrable_domain(comp_dom)
     email_str = str(fields.get("email") or "")
     if "@" in email_str:
-        edom = email_str.split("@", 1)[1].strip().lower()
+        edom = extract_registrable_domain(email_str)
         if edom and edom not in _FREE_EMAIL_DOMAINS:
             return edom
     return ""
@@ -1184,6 +1190,191 @@ def _classify_enrichment_readiness(
     return "needs_hint", "Add their website domain or LinkedIn URL so I match the exact company."
 
 
+_EMAIL_ADDR_IN_HDR_RE = re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+
+def _collect_self_emails_for_filter(conn: Any) -> set[str]:
+    """Collect the user's own email addresses from connected accounts (and high-frequency inbound 'to' headers)."""
+    own: set[str] = set()
+    try:
+        from tuikbrain.connectors.composio_ingest import list_all_composio_accounts
+
+        for accs in list_all_composio_accounts().values():
+            for acc in accs:
+                em = str(acc.get("email") or "").strip().lower()
+                if em and "@" in em:
+                    own.add(em)
+    except Exception:
+        pass
+    try:
+        to_rows = conn.execute(
+            """
+            SELECT frontmatter->>'to' AS to_hdr, COUNT(*) AS cnt
+            FROM pages
+            WHERE deleted_at IS NULL
+              AND frontmatter->>'source' IN ('gmail', 'outlook')
+              AND frontmatter->>'to' IS NOT NULL
+            GROUP BY 1
+            HAVING COUNT(*) >= 5
+            ORDER BY cnt DESC
+            LIMIT 10
+            """
+        ).fetchall()
+        for r in to_rows:
+            for addr in _EMAIL_ADDR_IN_HDR_RE.findall(str(r.get("to_hdr") or "")):
+                own.add(addr.lower())
+    except Exception:
+        pass
+    return own
+
+
+def _load_email_broadcast_signals(conn: Any, emails: set[str]) -> tuple[set[str], set[str]]:
+    """Inspect ingested email notes for a batch of sender emails.
+
+    Returns (human_email_senders, broadcast_only_senders):
+    - human_email_senders: emails that also appear in meetings or non-broadcast 1:1 emails
+    - broadcast_only_senders: emails whose ONLY email notes look like newsletters/sponsors/automated blasts
+    """
+    if not emails:
+        return set(), set()
+    human_engaged: set[str] = set()
+    sender_stats: dict[str, list[bool]] = {}
+    try:
+        # Check meetings/voice/manual mentions for any of these emails
+        mrows = conn.execute(
+            """
+            SELECT page_type, frontmatter, LEFT(content, 5000) AS snippet
+            FROM pages
+            WHERE deleted_at IS NULL
+              AND (
+                page_type = 'meeting'
+                OR frontmatter->>'source' IN ('gmail', 'outlook', 'granola', 'fireflies', 'googlecalendar')
+              )
+            ORDER BY updated_at DESC
+            LIMIT 400
+            """
+        ).fetchall()
+        for r in mrows:
+            fm = r.get("frontmatter") or {}
+            ptype = str(r.get("page_type") or "")
+            src = str(fm.get("source") or "").lower()
+            snippet = str(r.get("snippet") or "")
+            if ptype == "meeting" or src in {"granola", "fireflies", "googlecalendar"}:
+                low_blob = f"{json.dumps(fm, default=str)} {snippet}".lower()
+                for em in emails:
+                    if em in low_blob:
+                        human_engaged.add(em)
+                continue
+            from_hdr = str(fm.get("from") or fm.get("sender") or "").lower()
+            if not from_hdr:
+                continue
+            matched = [em for em in emails if em in from_hdr]
+            if not matched:
+                continue
+            if fm.get("automated_email"):
+                is_bcast = True
+            else:
+                subj = str(fm.get("title") or "")
+                is_bcast, _ = is_broadcast_body_or_subject(subject=subj, body=snippet)
+            for em in matched:
+                sender_stats.setdefault(em, []).append(is_bcast)
+    except Exception:
+        return set(), set()
+
+    broadcast_only = {
+        em
+        for em, flags in sender_stats.items()
+        if flags and all(flags) and em not in human_engaged
+    }
+    return human_engaged, broadcast_only
+
+
+def _fix_stale_subdomain_company(fm: dict[str, Any], email: str) -> None:
+    """Repair legacy person stubs where company was mistakenly inferred as 'Mail', 'Updates', 'Outlook', etc."""
+    comp = str(fm.get("company") or "").strip().lower()
+    if comp in {
+        "mail", "email", "updates", "newsletter", "notifications", "marketing", "team", "partners", "promo",
+        "outlook", "gmail", "googlemail", "hotmail", "yahoo", "icloud", "live", "proton", "protonmail",
+    } and email:
+        better = extract_registrable_company(email)
+        if better:
+            fm["company"] = better
+        else:
+            fm.pop("company", None)
+
+
+def _evaluate_contact_noise(
+    row: dict[str, Any],
+    *,
+    self_emails: set[str],
+    human_engaged: set[str],
+    broadcast_only: set[str],
+) -> tuple[bool, str, str]:
+    fm = dict(row.get("frontmatter") or {})
+    ptype = str(row.get("page_type") or "person")
+    title = str(row.get("title") or "")
+    email = str(fm.get("email") or "").strip().lower()
+    src = str(fm.get("source") or "").strip().lower()
+    has_eng = bool(email and email in human_engaged)
+
+    is_noise, cat, reason = classify_contact_noise(
+        name=title,
+        email=email,
+        company=str(fm.get("company") or ""),
+        page_type=ptype,
+        source=src,
+        frontmatter=fm,
+        self_emails=self_emails,
+        has_human_engagement=has_eng,
+    )
+    if is_noise:
+        return True, cat, reason
+    if ptype == "person" and email and email in broadcast_only and src in {"gmail", "outlook", ""}:
+        return True, "newsletter", "only seen in automated newsletter/sponsor/marketing emails"
+    return False, "human", "ok"
+
+
+def find_noisy_contacts(cfg: BrainConfig, *, limit: int = 200) -> list[dict[str, Any]]:
+    """Return existing person/company pages that look like newsletters, sponsors, ads, automated senders, or self."""
+    with get_conn(cfg) as conn:
+        rows = conn.execute(
+            """
+            SELECT slug, title, page_type, frontmatter, updated_at
+            FROM pages
+            WHERE deleted_at IS NULL
+              AND page_type IN ('person', 'company')
+            ORDER BY updated_at DESC
+            LIMIT %s
+            """,
+            (max(1, min(int(limit), 500)),),
+        ).fetchall()
+        self_emails = _collect_self_emails_for_filter(conn)
+        emails = {
+            str((r.get("frontmatter") or {}).get("email") or "").strip().lower()
+            for r in rows
+            if (r.get("frontmatter") or {}).get("email")
+        }
+        human_engaged, broadcast_only = _load_email_broadcast_signals(conn, emails)
+
+    noisy: list[dict[str, Any]] = []
+    for row in rows:
+        is_noise, cat, reason = _evaluate_contact_noise(
+            row, self_emails=self_emails, human_engaged=human_engaged, broadcast_only=broadcast_only
+        )
+        if is_noise:
+            fm = row.get("frontmatter") or {}
+            noisy.append(
+                {
+                    "slug": str(row["slug"]),
+                    "title": str(row["title"]),
+                    "email": str(fm.get("email") or ""),
+                    "category": cat,
+                    "reason": reason,
+                }
+            )
+    return noisy
+
+
 def _build_enrichment_candidate(
     row: dict[str, Any],
     works_at_map: dict[str, str],
@@ -1192,6 +1383,8 @@ def _build_enrichment_candidate(
     title = str(row["title"])
     ptype = str(row["page_type"])
     fm = dict(row.get("frontmatter") or {})
+    if ptype == "person":
+        _fix_stale_subdomain_company(fm, str(fm.get("email") or ""))
     if ptype == "person" and not fm.get("company") and slug in works_at_map:
         fm["company"] = works_at_map[slug]
 
@@ -1236,7 +1429,7 @@ def suggest_enrichment_candidates(
     limit: int = 10,
     page_type: str | None = None,
 ) -> dict[str, Any]:
-    """Identify people and companies missing profile info or social links, with tailored enrichment strategies."""
+    """Identify real people and companies missing profile info or social links, filtering out newsletters/sponsors/spam."""
     ecfg = load_enrichment_config(cfg)
     cooldown_days = int(ecfg.get("cooldown_days", 7))
     eff_limit = max(1, min(int(limit), 50))
@@ -1250,7 +1443,7 @@ def suggest_enrichment_candidates(
             WHERE deleted_at IS NULL
               AND page_type = ANY(%s)
             ORDER BY (last_enriched_at IS NULL) DESC, updated_at DESC
-            LIMIT 100
+            LIMIT 250
             """,
             (types,),
         ).fetchall()
@@ -1258,14 +1451,31 @@ def suggest_enrichment_candidates(
         edge_rows = conn.execute(
             "SELECT source_slug, target_slug, relation FROM edges WHERE relation = 'works_at'"
         ).fetchall()
+        self_emails = _collect_self_emails_for_filter(conn)
+        emails = {
+            str((r.get("frontmatter") or {}).get("email") or "").strip().lower()
+            for r in rows
+            if (r.get("frontmatter") or {}).get("email")
+        }
+        human_engaged, broadcast_only = _load_email_broadcast_signals(conn, emails)
 
+    _free_comp_names = {"gmail", "googlemail", "yahoo", "hotmail", "outlook", "live", "icloud", "me", "proton", "protonmail", "aol"}
     works_at_map = {
-        str(er["source_slug"]): str(er["target_slug"]).split("/")[-1].replace("-", " ").title()
+        str(er["source_slug"]): comp_title
         for er in edge_rows
+        if (comp_title := str(er["target_slug"]).split("/")[-1].replace("-", " ").title())
+        and comp_title.lower() not in _free_comp_names
     }
 
     candidates: list[dict[str, Any]] = []
+    filtered_noise_count = 0
     for row in rows:
+        is_noise, _cat, _reason = _evaluate_contact_noise(
+            row, self_emails=self_emails, human_engaged=human_engaged, broadcast_only=broadcast_only
+        )
+        if is_noise:
+            filtered_noise_count += 1
+            continue
         candidate = _build_enrichment_candidate(row, works_at_map)
         if candidate is None:
             continue
@@ -1275,49 +1485,62 @@ def suggest_enrichment_candidates(
 
     return {
         "count": len(candidates),
+        "filtered_noise_count": filtered_noise_count,
         "cooldown_days": cooldown_days,
         "candidates": candidates,
     }
 
 
 def format_enrichment_candidates_markdown(data: dict[str, Any]) -> str:
-    """Format enrichment candidates (or honest empty state) in plain English for Telegram."""
+    """Format enrichment candidates (or honest empty state) in clean, airy plain English for Telegram."""
     candidates = data.get("candidates") or []
+    filtered_n = int(data.get("filtered_noise_count") or 0)
     if not candidates:
+        extra = (
+            f"\n\nI also skipped **{filtered_n}** automated, newsletter, or sponsor senders automatically."
+            if filtered_n > 0
+            else ""
+        )
         return (
-            "🔎 *Contacts & Companies Worth Enriching*\n\n"
-            "I checked your Tuik Brain: there are no new contacts or companies needing enrichment right now.\n\n"
+            "🔎 **Contacts & Companies Worth Enriching**\n\n"
+            "I checked your Tuik Brain: there are no new contacts or companies needing enrichment right now."
+            f"{extra}\n\n"
             "Whenever you want me to look up someone (even if they aren't saved in your brain yet), "
-            "just ask (e.g. \"Find the LinkedIn of Garry Tan at Y Combinator\")."
+            'just ask (for example: "Find the LinkedIn of Garry Tan at Y Combinator").'
         )
 
     ready = [c for c in candidates if c.get("readiness") != "needs_hint"]
     need_hint = [c for c in candidates if c.get("readiness") == "needs_hint"]
 
-    lines = [f"🔎 *Contacts & Companies Worth Enriching ({len(candidates)})*"]
+    lines = [f"🔎 **Contacts & Companies Worth Enriching ({len(candidates)})**"]
+    if filtered_n > 0:
+        lines.append(f"\nAutomatically filtered out **{filtered_n}** newsletters, sponsors, and automated senders.")
+
     if ready:
-        lines.append("\n*Ready to enrich right away:*")
+        lines.append("\n**Ready to enrich right away:**")
         for c in ready:
             known = c.get("known_info") or {}
             known_bits = [f"{k.replace('_', ' ')}: {v}" for k, v in list(known.items())[:2]]
             missing_bits = ", ".join(m.replace("_", " ") for m in (c.get("missing_fields") or [])[:4])
-            meta = f" ({'; '.join(known_bits)})" if known_bits else ""
-            lines.append(f"• *{c['title']}*{meta}")
+            meta = f" ({', '.join(known_bits)})" if known_bits else ""
+            block = [f"\n• **{c['title']}**{meta}"]
             if missing_bits:
-                lines.append(f"  Missing: {missing_bits}")
-            lines.append(f"  Strategy: {c['recommended_strategy']}")
+                block.append(f"  **Missing:** {missing_bits}")
+            block.append(f"  **Next step:** {c['recommended_strategy']}")
+            lines.extend(block)
 
     if need_hint:
-        lines.append("\n*Need a quick hint first (to avoid matching the wrong person):*")
+        lines.append("\n**Need a quick hint first:**")
         for c in need_hint:
             missing_bits = ", ".join(m.replace("_", " ") for m in (c.get("missing_fields") or [])[:4])
-            lines.append(f"• *{c['title']}*")
+            block = [f"\n• **{c['title']}**"]
             if missing_bits:
-                lines.append(f"  Missing: {missing_bits}")
-            lines.append(f"  Strategy: {c['recommended_strategy']}")
+                block.append(f"  **Missing:** {missing_bits}")
+            block.append(f"  **Next step:** {c['recommended_strategy']}")
+            lines.extend(block)
 
     lines.append(
-        "\nReply with a name to enrich them, or share a company/LinkedIn link for anyone needing a hint."
+        "\nReply with a name to enrich them, or share a company or LinkedIn link for anyone needing a hint."
     )
     return "\n".join(lines)
 
@@ -1475,7 +1698,7 @@ def enrich_stale(cfg: BrainConfig, *, limit: int | None = None) -> list[dict[str
     with get_conn(cfg) as conn:
         rows = conn.execute(
             """
-            SELECT slug
+            SELECT slug, title, page_type, frontmatter
             FROM pages
             WHERE deleted_at IS NULL
               AND page_type IN ('person', 'company')
@@ -1486,13 +1709,27 @@ def enrich_stale(cfg: BrainConfig, *, limit: int | None = None) -> list[dict[str
             ORDER BY last_enriched_at NULLS FIRST, updated_at DESC
             LIMIT %s
             """,
-            (cooldown_days, max_items),
+            (cooldown_days, max(max_items * 6, 40)),
         ).fetchall()
+        self_emails = _collect_self_emails_for_filter(conn)
+        emails = {
+            str((r.get("frontmatter") or {}).get("email") or "").strip().lower()
+            for r in rows
+            if (r.get("frontmatter") or {}).get("email")
+        }
+        human_engaged, broadcast_only = _load_email_broadcast_signals(conn, emails)
 
     results: list[dict[str, Any]] = []
     for row in rows:
+        is_noise, _cat, _reason = _evaluate_contact_noise(
+            row, self_emails=self_emails, human_engaged=human_engaged, broadcast_only=broadcast_only
+        )
+        if is_noise:
+            continue
         try:
             results.append(enrich_entity(cfg, row["slug"]))
         except Exception as exc:
             results.append({"slug": row["slug"], "status": "error", "error": str(exc)})
+        if len(results) >= max_items:
+            break
     return results

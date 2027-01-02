@@ -1797,14 +1797,84 @@ def _find_target_loops(conn: Any, *, loop_id: int, title: str, new_status: str) 
     return [dict(row)] if row else []
 
 
+def _find_bulk_target_loops(
+    conn: Any,
+    *,
+    older_than_days: int = 0,
+    loop_ids: list[int] | None = None,
+    owner: str = "",
+    counterparty: str = "",
+    source_slug: str = "",
+) -> list[dict[str, Any]]:
+    clauses = [
+        "ol.status = 'open'",
+        "NOT EXISTS (SELECT 1 FROM pages p WHERE p.slug = ol.source_slug AND p.deleted_at IS NOT NULL)",
+    ]
+    params: list[Any] = []
+    clean_ids = [int(x) for x in (loop_ids or []) if isinstance(x, (int, str)) and str(x).strip().isdigit() and int(x) > 0]
+    if clean_ids:
+        clauses.append("ol.id = ANY(%s)")
+        params.append(clean_ids)
+    if older_than_days > 0:
+        clauses.append("ol.created_at <= NOW() - (%s * INTERVAL '1 day')")
+        params.append(int(older_than_days))
+    if owner.strip():
+        clauses.append("LOWER(ol.owner) = LOWER(%s)")
+        params.append(owner.strip())
+    if counterparty.strip():
+        clauses.append("ol.counterparty ILIKE %s ESCAPE '\\'")
+        params.append(f"%{_escape_like(counterparty.strip())}%")
+    if source_slug.strip():
+        clauses.append("ol.source_slug = %s")
+        params.append(source_slug.strip())
+    sql = (
+        "SELECT ol.id, ol.title, ol.source_slug, ol.status, ol.closed_at "
+        f"FROM open_loops ol WHERE {' AND '.join(clauses)} ORDER BY ol.updated_at DESC"
+    )
+    rows = conn.execute(sql, tuple(params)).fetchall()
+    return [dict(r) for r in rows]
+
+
 def _transition_loops(
-    cfg: BrainConfig, *, act: str, loop_id: int, title: str
+    cfg: BrainConfig,
+    *,
+    act: str,
+    loop_id: int,
+    title: str,
+    scope: str = "",
+    older_than_days: int = 0,
+    loop_ids: list[int] | None = None,
+    owner: str = "",
+    counterparty: str = "",
+    source_slug: str = "",
 ) -> dict[str, Any]:
-    new_status = "open" if act == "reopen" else act
+    norm_scope = scope.strip().lower()
+    is_bulk = act in {"dismiss_all", "done_all"} or norm_scope in {"all", "stale"} or older_than_days > 0 or bool(loop_ids)
+    base_act = "dismiss" if act == "dismiss_all" else ("done" if act == "done_all" else act)
+    new_status = "open" if base_act == "reopen" else base_act
+    eff_days = int(older_than_days) if int(older_than_days or 0) > 0 else (30 if norm_scope == "stale" else 0)
+
     with get_conn(cfg) as conn:
-        target_rows = _find_target_loops(conn, loop_id=loop_id, title=title, new_status=new_status)
-        if not target_rows:
-            raise FileNotFoundError("Matching follow-up not found. Pass loop_id or a matching title.")
+        if is_bulk:
+            target_rows = _find_bulk_target_loops(
+                conn,
+                older_than_days=eff_days,
+                loop_ids=loop_ids,
+                owner=owner,
+                counterparty=counterparty,
+                source_slug=source_slug,
+            )
+            if not target_rows:
+                return {
+                    "status": new_status,
+                    "updated_count": 0,
+                    "bulk": True,
+                    "message": "No matching open follow-ups found.",
+                }
+        else:
+            target_rows = _find_target_loops(conn, loop_id=loop_id, title=title, new_status=new_status)
+            if not target_rows:
+                raise FileNotFoundError("Matching follow-up not found. Pass loop_id or a matching title.")
 
     for trow in target_rows:
         if trow.get("source_slug"):
@@ -1839,7 +1909,7 @@ def _transition_loops(
     _record_loop_undo(
         cfg,
         {
-            "action": f"loop_{act}",
+            "action": f"loop_{base_act}",
             "items": [
                 {
                     "id": trow["id"],
@@ -1852,7 +1922,14 @@ def _transition_loops(
             ],
         },
     )
-    return {"status": new_status, "loop": updated_rows[0], "updated_count": len(updated_rows)}
+    out: dict[str, Any] = {
+        "status": new_status,
+        "updated_count": len(updated_rows),
+        "bulk": is_bulk,
+    }
+    if updated_rows:
+        out["loop"] = updated_rows[0]
+    return out
 
 
 def manage_loops(
@@ -1867,6 +1944,9 @@ def manage_loops(
     source_slug: str = "",
     loop_id: int = 0,
     limit: int = 30,
+    scope: str = "",
+    older_than_days: int = 0,
+    loop_ids: list[int] | None = None,
 ) -> dict[str, Any]:
     act = action.strip().lower()
     if act == "list":
@@ -1887,9 +1967,22 @@ def manage_loops(
             due_date=due_date,
             source_slug=source_slug,
         )
-    if act in {"done", "dismiss", "reopen"}:
-        return _transition_loops(cfg, act=act, loop_id=loop_id, title=title)
-    raise ValueError(f"Unknown loops action '{action}'. Use: list, add, done, dismiss, reopen.")
+    if act in {"done", "dismiss", "reopen", "dismiss_all", "done_all"}:
+        return _transition_loops(
+            cfg,
+            act=act,
+            loop_id=loop_id,
+            title=title,
+            scope=scope,
+            older_than_days=older_than_days,
+            loop_ids=loop_ids,
+            owner=owner,
+            counterparty=counterparty,
+            source_slug=source_slug,
+        )
+    raise ValueError(
+        f"Unknown loops action '{action}'. Use: list, add, done, dismiss, reopen, dismiss_all, done_all."
+    )
 
 
 _LOOP_UNDO_CURSOR = "last_loop_undo"
@@ -2050,7 +2143,14 @@ def _undo_loop_entry(cfg: BrainConfig, loop_data: dict[str, Any]) -> dict[str, A
         _revert_single_loop_item_vault(cfg, act, item)
     _clear_loop_undo(cfg)
     first_title = str((items[0] or {}).get("title") or "follow-up") if items else "follow-up"
-    if act == "loop_add":
+    if len(items) > 1:
+        if act == "loop_add":
+            summary = f"Removed {len(items)} newly added follow-ups."
+        elif str(items[0].get("prev_status") or "open") == "open":
+            summary = f"Reopened {len(items)} follow-ups."
+        else:
+            summary = f"Restored {len(items)} follow-ups."
+    elif act == "loop_add":
         summary = f"Removed newly added follow-up *{first_title}*."
     elif items and str(items[0].get("prev_status") or "open") == "open":
         summary = f"Reopened follow-up *{first_title}*."

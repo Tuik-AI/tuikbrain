@@ -17,6 +17,7 @@ import httpx
 
 from tuikbrain.billing import ProviderCreditsError, is_credits_error
 from tuikbrain.config import BrainConfig, load_config, load_env
+from tuikbrain.contact_filter import is_automated_email_message
 from tuikbrain.connectors.creds import (
     ensure_attendee_person_stubs,
     get_cursor,
@@ -1143,7 +1144,21 @@ def _maybe_fetch_full_gmail_message(
     return msg
 
 
-def _extract_gmail_message_fields(msg: dict[str, Any]) -> tuple[str, str, str, str, str]:
+def _connected_self_emails() -> set[str]:
+    """Return lowercase email addresses belonging to the user's connected accounts."""
+    emails: set[str] = set()
+    try:
+        for accs in list_all_composio_accounts().values():
+            for acc in accs:
+                em = str(acc.get("email") or "").strip().lower()
+                if em and "@" in em:
+                    emails.add(em)
+    except Exception:
+        pass
+    return emails
+
+
+def _extract_gmail_message_fields(msg: dict[str, Any]) -> tuple[str, str, str, str, str, dict[str, str], list[str]]:
     payload = msg.get("payload") or {}
     hdrs = {
         str(h.get("name", "")).lower(): str(h.get("value", ""))
@@ -1155,7 +1170,8 @@ def _extract_gmail_message_fields(msg: dict[str, Any]) -> tuple[str, str, str, s
     to = _first_str(hdrs.get("to"), msg.get("to")).strip()
     date_hdr = _first_str(hdrs.get("date"), msg.get("messageTimestamp")).strip()
     body = _first_str(_decode_gmail_body(payload), msg.get("messageText"), msg.get("snippet"))
-    return subject, sender, to, date_hdr, body
+    label_ids = [str(x) for x in (msg.get("labelIds") or msg.get("labels") or []) if x]
+    return subject, sender, to, date_hdr, body, hdrs, label_ids
 
 
 def _write_gmail_message_note(
@@ -1166,12 +1182,25 @@ def _write_gmail_message_note(
     acc_id: str,
     account_alias: str | None,
     msg: dict[str, Any],
+    self_emails: set[str] | None = None,
 ) -> tuple[bool, int]:
     mid = _first_str(msg.get("id"), msg.get("messageId"))
     if not mid or should_skip_ingested(cfg, source="gmail", external_id=mid):
         return False, 0
     msg = _maybe_fetch_full_gmail_message(client, api_key=api_key, acc_id=acc_id, mid=mid, msg=msg)
-    subject, sender, to, date_hdr, body = _extract_gmail_message_fields(msg)
+    subject, sender, to, date_hdr, body, hdrs, label_ids = _extract_gmail_message_fields(msg)
+    sender_stubs = _extract_sender_stub(sender)
+    sender_name = str(sender_stubs[0].get("name") or "") if sender_stubs else ""
+    sender_email = str(sender_stubs[0].get("email") or "") if sender_stubs else ""
+    is_auto, auto_reason = is_automated_email_message(
+        headers=hdrs,
+        label_ids=label_ids,
+        subject=subject,
+        body=body,
+        sender_name=sender_name,
+        sender_email=sender_email,
+        self_emails=self_emails,
+    )
     stem = slugify(f"email-{subject[:48]}-{mid[:8]}")
     fm: dict[str, Any] = {
         "type": "note",
@@ -1183,6 +1212,9 @@ def _write_gmail_message_note(
         "date": date_hdr,
         "external_id": mid,
     }
+    if is_auto:
+        fm["automated_email"] = True
+        fm["automated_reason"] = auto_reason
     alias_clean = (account_alias or "").strip()
     if alias_clean:
         fm["account_alias"] = alias_clean
@@ -1192,10 +1224,13 @@ def _write_gmail_message_note(
     mark_ingested(cfg, source="gmail", external_id=mid, page_slug=f"notes/{stem}")
     if written_path is None:
         return False, 0
+    if is_auto:
+        return True, 0
     stubs = ensure_attendee_person_stubs(
         cfg.vault_path,
-        _extract_sender_stub(sender),
+        sender_stubs,
         source="gmail",
+        self_emails=self_emails,
         cfg=cfg,
     )
     return True, stubs
@@ -1221,13 +1256,20 @@ def ingest_composio_gmail(
             _, last_sync = get_cursor(cfg, "composio:gmail")
         days = 14 if last_sync is None else max(1, int((datetime.now(UTC) - last_sync).days) + 2)
         q = f"newer_than:{days}d -category:promotions -category:social"
+        self_emails = _connected_self_emails()
 
         written = 0
         person_stubs = 0
         with httpx.Client(timeout=30.0) as client:
             for msg in _fetch_composio_gmail_messages(client, api_key=api_key, acc_id=acc_id, query=q, cfg=cfg):
                 wrote, stubs = _write_gmail_message_note(
-                    cfg, client, api_key=api_key, acc_id=acc_id, account_alias=account_alias, msg=msg
+                    cfg,
+                    client,
+                    api_key=api_key,
+                    acc_id=acc_id,
+                    account_alias=account_alias,
+                    msg=msg,
+                    self_emails=self_emails,
                 )
                 if wrote:
                     person_stubs += stubs
@@ -1508,7 +1550,9 @@ def _write_one_calendar_event_note(
         )
     if written_path is None:
         return False, 0
-    stubs = ensure_attendee_person_stubs(cfg.vault_path, atts, source=source, cfg=cfg)
+    stubs = ensure_attendee_person_stubs(
+        cfg.vault_path, atts, source=source, self_emails=_connected_self_emails(), cfg=cfg
+    )
     return True, stubs
 
 
@@ -1659,6 +1703,14 @@ def _write_outlook_message_note(
     ):
         return False, 0
     sender_name, sender_email, sender_disp, to_list, received, body_txt = _extract_outlook_message_fields(msg)
+    self_emails = _connected_self_emails()
+    is_auto, auto_reason = is_automated_email_message(
+        subject=subject,
+        body=body_txt,
+        sender_name=sender_name,
+        sender_email=sender_email,
+        self_emails=self_emails,
+    )
     fm: dict[str, Any] = {
         "type": "note",
         "title": f"Email: {subject}",
@@ -1669,6 +1721,9 @@ def _write_outlook_message_note(
         "date": received,
         "external_id": mid,
     }
+    if is_auto:
+        fm["automated_email"] = True
+        fm["automated_reason"] = auto_reason
     if alias_clean:
         fm["account_alias"] = alias_clean
     md = f"# {subject}\n\n{acc_line}- **From:** {sender_disp}\n- **Date:** {received}\n\n{body_txt[:12000]}\n"
@@ -1676,12 +1731,14 @@ def _write_outlook_message_note(
     mark_ingested(cfg, source="outlook_mail", external_id=mid, page_slug=f"notes/{stem}")
     if written_path is None:
         return False, 0
-    stubs = (
-        ensure_attendee_person_stubs(
-            cfg.vault_path, [{"name": sender_name, "email": sender_email}], source="outlook", cfg=cfg
-        )
-        if sender_email
-        else 0
+    if is_auto or not sender_email:
+        return True, 0
+    stubs = ensure_attendee_person_stubs(
+        cfg.vault_path,
+        [{"name": sender_name, "email": sender_email}],
+        source="outlook",
+        self_emails=self_emails,
+        cfg=cfg,
     )
     return True, stubs
 

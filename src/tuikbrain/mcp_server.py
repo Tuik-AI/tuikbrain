@@ -347,10 +347,46 @@ def brain_append(
 
 
 @_brain_tool()
-def brain_forget(slug: str, reason: str = "archived") -> str:
-    """Archive/remove a duplicate or unwanted item from active search (safely reversible via restore)."""
+def brain_forget(
+    slug: str = "",
+    reason: str = "archived",
+    slugs: list[str] | None = None,
+    noisy_contacts: bool = False,
+) -> str:
+    """Archive/remove one item, a batch of slugs, or all noisy newsletter/sponsor/automated contacts to .trash (reversible via restore)."""
     cfg = load_config()
     try:
+        if noisy_contacts:
+            from tuikbrain.enrich import find_noisy_contacts
+
+            noisy = find_noisy_contacts(cfg, limit=250)
+            target_slugs = [str(item["slug"]) for item in noisy if item.get("slug")]
+        elif slugs:
+            target_slugs = [str(s).strip() for s in slugs if str(s).strip()]
+        else:
+            target_slugs = []
+
+        if noisy_contacts or slugs:
+            archived: list[str] = []
+            errors: list[str] = []
+            for s in target_slugs:
+                try:
+                    forget_page(cfg, s, reason=reason or ("noisy_contact" if noisy_contacts else "archived"))
+                    archived.append(s)
+                except Exception as exc:
+                    errors.append(f"{s}: {exc}")
+            return _dump_mcp(
+                {
+                    "status": "archived_bulk",
+                    "archived_count": len(archived),
+                    "archived_slugs": archived[:30],
+                    "errors": errors[:10],
+                },
+                cfg.vault_path,
+            )
+
+        if not slug.strip():
+            return _dump_mcp({"error": "Provide a slug, a list of slugs, or noisy_contacts=True."}, cfg.vault_path)
         return _dump_mcp(forget_page(cfg, slug, reason=reason), cfg.vault_path)
     except Exception as exc:
         return _dump_mcp({"error": str(exc)}, cfg.vault_path)
@@ -487,8 +523,15 @@ def brain_loops(
     source_slug: str = "",
     loop_id: int = 0,
     limit: int = 30,
+    scope: str = "",
+    older_than_days: int = 0,
+    loop_ids: list[int] | None = None,
 ) -> str:
-    """Manage open commitments, action items, and waiting-on follow-ups (`list`, `add`, `done`, `dismiss`, `reopen`).
+    """Manage open commitments, action items, and waiting-on follow-ups (`list`, `add`, `done`, `dismiss`, `reopen`, `dismiss_all`, `done_all`).
+
+    For bulk cleanup (all open follow-ups, stale follow-ups older than N days, or a selected list of IDs),
+    call once with `action='dismiss_all'` or `action='done_all'` (optionally with `older_than_days`, `scope='stale'`,
+    `owner`, `counterparty`, or `loop_ids`) instead of looping one by one. All bulk updates are reversible via `brain_undo`.
 
     Do not call `add` for action items already included as `- [ ]` checkboxes in `brain_remember`
     or extracted by `brain_capture_voice` — those sync automatically.
@@ -507,6 +550,9 @@ def brain_loops(
                 source_slug=source_slug,
                 loop_id=loop_id,
                 limit=limit,
+                scope=scope,
+                older_than_days=older_than_days,
+                loop_ids=loop_ids,
             ),
             cfg.vault_path,
         )

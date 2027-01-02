@@ -339,6 +339,36 @@ def cmd_append(args: argparse.Namespace) -> int:
 
 def cmd_forget(args: argparse.Namespace) -> int:
     cfg = load_config()
+    if getattr(args, "noisy_contacts", False):
+        from tuikbrain.enrich import find_noisy_contacts
+
+        noisy = find_noisy_contacts(cfg, limit=250)
+        archived: list[str] = []
+        for item in noisy:
+            s = str(item.get("slug") or "")
+            if not s:
+                continue
+            try:
+                forget_page(cfg, s, reason=args.reason or "noisy_contact")
+                archived.append(s)
+            except Exception:
+                continue
+        _print_json({"status": "archived_bulk", "archived_count": len(archived), "archived_slugs": archived[:30]})
+        return 0
+    raw_slugs = str(getattr(args, "slugs", "") or "").strip()
+    if raw_slugs:
+        archived = []
+        for s in [tok.strip() for tok in raw_slugs.split(",") if tok.strip()]:
+            try:
+                forget_page(cfg, s, reason=args.reason)
+                archived.append(s)
+            except Exception:
+                continue
+        _print_json({"status": "archived_bulk", "archived_count": len(archived), "archived_slugs": archived[:30]})
+        return 0
+    if not args.slug:
+        print("Provide a slug, --slugs, or --noisy-contacts", file=sys.stderr)
+        return 1
     _print_json(forget_page(cfg, args.slug, reason=args.reason))
     return 0
 
@@ -403,6 +433,10 @@ def cmd_graph(args: argparse.Namespace) -> int:
 
 def cmd_loops(args: argparse.Namespace) -> int:
     cfg = load_config()
+    parsed_ids: list[int] | None = None
+    raw_ids = str(getattr(args, "ids", "") or "").strip()
+    if raw_ids:
+        parsed_ids = [int(tok.strip()) for tok in raw_ids.split(",") if tok.strip().isdigit()]
     _print_json(
         manage_loops(
             cfg,
@@ -415,6 +449,9 @@ def cmd_loops(args: argparse.Namespace) -> int:
             source_slug=args.source_slug,
             loop_id=args.id,
             limit=args.limit,
+            scope=getattr(args, "scope", ""),
+            older_than_days=int(getattr(args, "older_than_days", 0) or 0),
+            loop_ids=parsed_ids,
         )
     )
     return 0
@@ -956,9 +993,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--no-embed", action="store_true")
     sp.set_defaults(func=cmd_append)
 
-    sp = sub.add_parser("forget", help="Soft-delete a page to .trash (reversible via restore)")
-    sp.add_argument("slug")
+    sp = sub.add_parser("forget", help="Soft-delete a page (or noisy contacts) to .trash (reversible via restore)")
+    sp.add_argument("slug", nargs="?", default="")
     sp.add_argument("--reason", default="archived")
+    sp.add_argument("--slugs", default="", help="Comma-separated slugs to archive in bulk")
+    sp.add_argument("--noisy-contacts", action="store_true", help="Archive all detected newsletter/sponsor/automated contacts")
     sp.set_defaults(func=cmd_forget)
 
     sp_cb = sub.add_parser("clean-brain", help="Archive all active notes and open follow-ups to .trash")
@@ -998,7 +1037,11 @@ def build_parser() -> argparse.ArgumentParser:
     sp.set_defaults(func=cmd_graph)
 
     sp = sub.add_parser("loops", help="Manage open commitments, action items, and waiting-on follow-ups")
-    sp.add_argument("--action", choices=["list", "add", "done", "dismiss", "reopen"], default="list")
+    sp.add_argument(
+        "--action",
+        choices=["list", "add", "done", "dismiss", "reopen", "dismiss_all", "done_all"],
+        default="list",
+    )
     sp.add_argument("--status", default="open")
     sp.add_argument("--owner", default="")
     sp.add_argument("--counterparty", default="")
@@ -1007,6 +1050,9 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--source-slug", default="")
     sp.add_argument("--id", type=int, default=0)
     sp.add_argument("--limit", type=int, default=30)
+    sp.add_argument("--scope", default="")
+    sp.add_argument("--older-than-days", type=int, default=0)
+    sp.add_argument("--ids", default="")
     sp.set_defaults(func=cmd_loops)
 
     sp = sub.add_parser("enrich", help="Enrich a person or company via treg.to + gemini-4-hydrogen")
